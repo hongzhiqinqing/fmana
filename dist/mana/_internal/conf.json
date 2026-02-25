@@ -1,0 +1,13 @@
+{
+    "ftp-address": "10.2.110.15",
+    "ftp-user": "bmc-image",
+    "ftp-passwd": "ncbmc@123456",
+    "ftp-watch-path": "/katio",
+    "storage-image-path": "D:/yfTemp/tmp-storage",
+    "storage-max-perday": "5",
+    "storage-max-day": "3",
+    "image-watch": [
+        "obmc-phosphor-image-g50.static.mtd.all.tar",
+        "obmc-phosphor-image-r6450h0zx.static.mtd.all.tar"
+    ]
+}
