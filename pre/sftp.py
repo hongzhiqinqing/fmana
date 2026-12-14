@@ -5,7 +5,7 @@ import hashlib
 import ftplib
 
 import configure
-import storage
+import app.src.storage as storage
 
 ftp_address = "10.2.110.15"
 ftp_user = "bmc-image"

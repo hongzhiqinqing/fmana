@@ -26,14 +26,21 @@ class Conf:
         return data
 
     def parse_configure(self):
-        self.ftp_address = self.json["ftp-address"]
-        self.ftp_user    = self.json["ftp-user"]
-        self.ftp_passwd  = self.json["ftp-passwd"]
+        self.ftp_address        = self.json["ftp-address"]
+        self.ftp_user           = self.json["ftp-user"]
+        self.ftp_passwd         = self.json["ftp-passwd"]
         self.ftp_watch_path     = self.json["ftp-watch-path"]
+
         self.storage_image_path = self.json["storage-image-path"]
         self.storage_max_perday = self.json["storage-max-perday"]
         self.storage_max_day    = self.json["storage-max-day"]
         self.image_watch        = self.json["image-watch"]
+
+        self.auto_upgrade       = self.json["auto-upgrade"]
+        self.RD_address         = self.json["RD-address"]
+        self.RD_port            = self.json["RD-port"]
+        self.RD_user            = self.json["RD-user"]
+        self.RD_passwd          = self.json["RD-passwd"]
 
     def update_ftp_configure(self):
         self.json["ftp-address"] = self.ftp_address

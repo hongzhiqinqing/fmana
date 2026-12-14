@@ -9,7 +9,8 @@ from PyQt5 import QtWidgets
 
 import configure
 import sftp
-import watch
+import app.src.watch as watch
+import notice
 
 class CommSignal(QObject):
     signal_1 = pyqtSignal(str)
@@ -25,11 +26,12 @@ class Stream(QObject):
 class ManaWin(QWidget):
     def __init__(self):
         super().__init__()
-        self.init_splash_screen()
+        #self.init_splash_screen()
         self.initUI()
         sys.stdout = Stream(newText=self.onUpdateEdit)
         self.sign.signal_1.connect(self.show_message_diaglog)
         self.init_msg_box()
+        #self.t = notice.Toast(self)
     
     def init_splash_screen(self):
         # 创建启动画面
@@ -82,25 +84,99 @@ class ManaWin(QWidget):
             app_name = "FMana-dev"
         self.setWindowTitle(app_name)
         self.resize(1200, 800)  # 设置窗口大小（宽，高）
+        
+        # 2. 设置窗口图标（任务栏缩略图）
+        icon_path = os.path.join(self.init_work_path(), 'favicon.png')
+        if os.path.exists(icon_path):
+            self.setWindowIcon(QIcon(icon_path))
+        
         self.conf = configure.Conf()
         self.sign = CommSignal()
         self.work_path = self.init_work_path()
         self.ftp_path_list = sftp.load_ftp_path()
         self.watch = watch.Watch(self.conf, self.sign)
-        
 
         m_layout = QHBoxLayout(self)
         z_1layout = QVBoxLayout(self)
 
-        z_1layout.addLayout(self.intiFtpUI())
+        z_1layout.addLayout(self.initBasicInfo())
         z_1layout.addSpacing(20)
         z_1layout.addLayout(self.initFtpScanConfUI())
         z_1layout.addStretch()
 
         self.debug_console = QTextEdit()
 
-        m_layout.addLayout(z_1layout, stretch=4)
+        m_layout.addLayout(z_1layout, stretch=1)
         m_layout.addWidget(self.debug_console, stretch=5)
+        m_layout.addStretch()
+
+    def initBasicInfo(self):
+        basic_info_layout = QVBoxLayout()
+        ###配置页签标题
+        basic_info_lable = QLabel()
+        basic_info_lable.setText("基础配置信息")
+        basic_info_lable.setAlignment(Qt.AlignCenter)
+        ###创建配置表格
+        basic_info_form_layout = QFormLayout()
+
+        ###FTP服务器地址
+        self.ftp_address_lable = QLabel()
+        self.ftp_address_lable.setText("FTP服务器地址")
+        self.ftp_address_line = QLineEdit()
+        self.ftp_address_line.setFixedWidth(400)
+        self.ftp_address_line.setText(self.conf.ftp_address)
+        basic_info_form_layout.addRow(self.ftp_address_lable, self.ftp_address_line)
+        ###FTP服务器用户
+        self.ftp_user_lable = QLabel()
+        self.ftp_user_lable.setText("FTP服务器用户")
+        self.ftp_user_line = QLineEdit()
+        self.ftp_user_line.setFixedWidth(400)
+        self.ftp_user_line.setText(self.conf.ftp_user)
+        basic_info_form_layout.addRow(self.ftp_user_lable, self.ftp_user_line)
+        ###FTP服务器密码
+        self.ftp_passwd_lable = QLabel()
+        self.ftp_passwd_lable.setText("FTP服务器密码")
+        self.ftp_passwd_line = QLineEdit()
+        self.ftp_passwd_line.setFixedWidth(400)
+        self.ftp_passwd_line.setText(self.conf.ftp_passwd)
+        basic_info_form_layout.addRow(self.ftp_passwd_lable, self.ftp_passwd_line)
+        ###RD服务器地址
+        self.rd_address_lable = QLabel()
+        self.rd_address_lable.setText("R&D服务器地址")
+        self.rd_address_line = QLineEdit()
+        self.rd_address_line.setFixedWidth(400)
+        self.rd_address_line.setText(self.conf.RD_address)
+        basic_info_form_layout.addRow(self.rd_address_lable, self.rd_address_line)
+        ###RD服务器端口
+        self.rd_port_lable = QLabel()
+        self.rd_port_lable.setText("R&D服务器端口")
+        self.rd_port_line = QLineEdit()
+        self.rd_port_line.setFixedWidth(400)
+        self.rd_port_line.setText(self.conf.RD_port)
+        basic_info_form_layout.addRow(self.rd_port_lable, self.rd_port_line)
+        ###RD服务器用户
+        self.rd_user_lable = QLabel()
+        self.rd_user_lable.setText("R&D服务器用户")
+        self.rd_user_line = QLineEdit()
+        self.rd_user_line.setFixedWidth(400)
+        self.rd_user_line.setText(self.conf.RD_user)
+        basic_info_form_layout.addRow(self.rd_user_lable, self.rd_user_line)
+        ###RD服务器密码
+        self.rd_passwd_lable = QLabel()
+        self.rd_passwd_lable.setText("R&D服务器密码")
+        self.rd_passwd_line = QLineEdit()
+        self.rd_passwd_line.setFixedWidth(400)
+        self.rd_passwd_line.setText(self.conf.RD_passwd)
+        basic_info_form_layout.addRow(self.rd_passwd_lable, self.rd_passwd_line)
+
+        ###保存配置按钮
+        basic_save_button = QPushButton('保存基础配置')
+        basic_save_button.clicked.connect(self.saveFtpConfigure)
+
+        basic_info_layout.addWidget(basic_info_lable)
+        basic_info_layout.addLayout(basic_info_form_layout)
+        basic_info_layout.addWidget(basic_save_button)
+        return basic_info_layout
 
     def initFtpScanConfUI(self):
         scanConfLayout = QVBoxLayout()
@@ -117,6 +193,7 @@ class ManaWin(QWidget):
         self.image_storage_line = QLineEdit()
         self.image_storage_line.setReadOnly(True)
         self.image_storage_line.setText(self.conf.storage_image_path)
+        self.image_storage_line.setFixedWidth(400)
         image_storage_lable = QLabel()
         image_storage_lable.setText("镜像保存地址")
         image_storage_button = QPushButton("")
@@ -145,12 +222,14 @@ class ManaWin(QWidget):
         image_save_lable = QLabel()
         image_save_lable.setText("最大保存天数")
         self.image_save_line.setText(str(self.conf.storage_max_day))
+        self.image_save_line.setFixedWidth(400)
 
 
         self.image_save_perday_line = QLineEdit()
         image_save_perday_lable = QLabel()
         image_save_perday_lable.setText("每日最大保存数量")
         self.image_save_perday_line.setText(str(self.conf.storage_max_perday))
+        self.image_save_perday_line.setFixedWidth(400)
 
         ConfFormLayout.addRow(image_storage_lable, self.image_storage_line)
         ConfFormLayout.addRow(image_watch_lable, self.image_watch_line)
@@ -243,16 +322,17 @@ class ManaWin(QWidget):
 
     def saveFtpConfigure(self):
         print("Start to save ftp server configuration")
-        self.conf.ftp_address = self.address_line.text()
-        self.conf.ftp_user    = self.user_line.text()
-        self.conf.ftp_passwd  = self.passwd_line.text()
+        self.conf.ftp_address = self.ftp_address_line.text()
+        self.conf.ftp_user    = self.ftp_user_line.text()
+        self.conf.ftp_passwd  = self.ftp_passwd_line.text()
         self.conf.update_ftp_configure()
-        msg_box = QMessageBox(self)
-        msg_box.setWindowTitle("提示")
-        msg_box.setText("保存FTP服务器配置成功")
-        msg_box.setStandardButtons(QMessageBox.Ok)
-        msg_box.button(QMessageBox.Ok).animateClick(2000)
-        msg_box.exec_()
+        #msg_box = QMessageBox(self)
+        #msg_box.setWindowTitle("提示")
+        #msg_box.setText("保存FTP服务器配置成功")
+        #msg_box.setStandardButtons(QMessageBox.Ok)
+        #msg_box.button(QMessageBox.Ok).animateClick(2000)
+        #msg_box.exec_()
+        self.t.show_message("保存FTP服务器配置成功")
 
     def show_message_diaglog(self, msg):
         self.msg_box.setWindowTitle("Image传输已完成")
@@ -265,6 +345,6 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     
     window = ManaWin()
-    window.splash.finish(window)
+    #window.splash.finish(window)
     window.show()
     sys.exit(app.exec_())
