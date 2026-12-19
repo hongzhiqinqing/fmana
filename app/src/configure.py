@@ -2,6 +2,19 @@ import json
 import sys
 import os
 
+
+def CONF_HEX_DEFAULT(value, default):
+    """校验十六进制颜色字符串(#RRGGBB): 合法返回原值(大写), 非法返回默认值。"""
+    if isinstance(value, str):
+        s = value.strip()
+        if len(s) == 7 and s[0] == '#':
+            try:
+                int(s[1:], 16)
+                return s.upper()
+            except ValueError:
+                pass
+    return default
+
 class Conf:
     def __init__(self):
         self.conf_path = self.init_conf_path()
@@ -43,6 +56,10 @@ class Conf:
                 "wallpaper-fallback": "",
                 "wave-pos": [],
                 "wave-size": 560,
+                "wave-style": "heartbeat",
+                "wave-outer-color": "#8CC8FF",
+                "wave-inner-color": "#78B9F5",
+                "wave-text-color": "#FFFFFF",
                 "auto-upgrade": True,
                 "RD-address": "",
                 "RD-port": "",
@@ -113,6 +130,17 @@ class Conf:
         except (TypeError, ValueError):
             self.wave_size = 560
 
+        # 心跳“开始监控”样式与配色(wave-style / wave-outer-color / wave-inner-color /
+        # wave-text-color): 个性化弹窗里可调, 重启后恢复。样式可选 heartbeat(心跳)/ snowflake(雪花),
+        # 配色为外圈/内圈/文字三色(十六进制 #RRGGBB)。取不到或非法时回退默认蓝白。
+        _style = str(self.json.get("wave-style", "heartbeat") or "heartbeat").strip().lower()
+        if _style not in ("heartbeat", "snowflake"):
+            _style = "heartbeat"
+        self.wave_style       = _style
+        self.wave_outer_color = CONF_HEX_DEFAULT(self.json.get("wave-outer-color"), "#8CC8FF")
+        self.wave_inner_color = CONF_HEX_DEFAULT(self.json.get("wave-inner-color"), "#78B9F5")
+        self.wave_text_color  = CONF_HEX_DEFAULT(self.json.get("wave-text-color"), "#FFFFFF")
+
         self.auto_upgrade       = self.json["auto-upgrade"]
         self.RD_address         = self.json["RD-address"]
         self.RD_port            = self.json.get("RD-port", "")
@@ -158,6 +186,15 @@ class Conf:
         """更新心跳“开始监控”圆的位置与大小(wave-pos / wave-size): 移动/调大小结束后落盘"""
         self.json["wave-pos"] = self.wave_pos
         self.json["wave-size"] = self.wave_size
+        self.update_json_to_file()
+
+    def update_wave_style_configure(self):
+        """更新心跳“开始监控”的样式与配色(wave-style / wave-outer-color /
+        wave-inner-color / wave-text-color): 个性化弹窗里调整后落盘, 重启后恢复。"""
+        self.json["wave-style"]      = str(getattr(self, "wave_style", "heartbeat") or "heartbeat")
+        self.json["wave-outer-color"] = str(getattr(self, "wave_outer_color", "#8CC8FF") or "#8CC8FF")
+        self.json["wave-inner-color"] = str(getattr(self, "wave_inner_color", "#78B9F5") or "#78B9F5")
+        self.json["wave-text-color"]  = str(getattr(self, "wave_text_color", "#FFFFFF") or "#FFFFFF")
         self.update_json_to_file()
 
     def update_sign_server_configure(self):

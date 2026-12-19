@@ -123,13 +123,35 @@ class Watch():
                 return False
 
     def dir_in_white_list(self, conf, path):
-        """白名单判定: 文件名精确匹配 conf.image_watch 列表中的条目即命中。
+        """白名单判定: 文件名按 conf.image_watch 列表中的通配规则匹配即命中。
+        支持 '*' 通配符:
+            *xxx         → 以 xxx 结尾 (如 *mtd.all.tar)
+            xxx*         → 以 xxx 开头 (如 mtd.all.tar*)
+            *xxx*        → 名字包含 xxx (如 *mtd.all.tar*)
+            无 '*'        → 精确匹配 (兼容历史配置)
         列表为空视为未配置, 不匹配任何文件(白名单不生效)。"""
         file_name = path.split('/')[-1]
         watch = getattr(conf, "image_watch", None) or []
         if isinstance(watch, str):
             watch = [watch]
-        return file_name in watch
+        for pattern in watch:
+            if self._match_image_watch(file_name, str(pattern)):
+                return True
+        return False
+
+    @staticmethod
+    def _match_image_watch(file_name, pattern):
+        """按 image-watch 单条通配规则匹配文件名(见 dir_in_white_list 说明)。"""
+        pattern = pattern.strip()
+        if not pattern:
+            return False
+        if pattern.startswith("*") and pattern.endswith("*"):
+            return pattern[1:-1] in file_name
+        if pattern.startswith("*"):
+            return file_name.endswith(pattern[1:])
+        if pattern.endswith("*"):
+            return file_name.startswith(pattern[:-1])
+        return file_name == pattern
 
     def get_file_info(self, ftp, file_path):
         mtime = ftp.voidcmd(f"MDTM {file_path}")[4:].strip()

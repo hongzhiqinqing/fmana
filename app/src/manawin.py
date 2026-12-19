@@ -1,7 +1,9 @@
 from PyQt5.QtWidgets import QWidget, QLabel,QLineEdit,QTextEdit,QPushButton,QSizePolicy,QCheckBox,QScrollArea
 from PyQt5.QtWidgets import QVBoxLayout, QHBoxLayout, QFormLayout
 from PyQt5.QtWidgets import QDialog, QComboBox, QFileDialog, QMessageBox, QLayout
+from PyQt5.QtWidgets import QListWidget, QInputDialog
 from PyQt5.QtWidgets import QFrame, QGridLayout, QApplication, QGraphicsScene, QGraphicsView, QGraphicsPixmapItem
+from PyQt5.QtWidgets import QColorDialog, QGroupBox
 from PyQt5.QtCore import (QTimer,QElapsedTimer,Qt,QPointF,QSizeF,QRectF,QUrl,QPropertyAnimation,QEasingCurve,
                           pyqtProperty,pyqtSignal,QObject,QEvent,QThread)
 from PyQt5.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QRadialGradient, QPainterPath, QImage, QPolygonF, QFont, QCursor, QImageReader
@@ -25,11 +27,26 @@ import upgrade
 import threading
 import weakref
 import notice
+import hashlib
+from collections import OrderedDict
 
-try:
-    import cv2          # OpenCV: 仅用于提取视频壁纸首帧做预览缩略图 (opencv-python-headless)
-except Exception:
-    cv2 = None          # 未安装 OpenCV 时兼容回退: 视频缩略图显示"视频"占位符, 视频壁纸仍可播放(走 QtMultimedia)
+_CV2 = None             # 惰性加载的 OpenCV 模块(仅确需提取视频首帧/问分辨率时才 import)
+_CV2_TRIED = False
+
+
+def _get_cv2():
+    """惰性加载 OpenCV: 仅在确需提取视频首帧/取得原生分辨率时才 import, 避免进程启动即常驻
+    数十上百 MB 的 OpenCV 原生 DLL(这是内存基线偏高的主要来源之一)。未装/导入失败返回 None。"""
+    global _CV2, _CV2_TRIED
+    if _CV2_TRIED:
+        return _CV2
+    _CV2_TRIED = True
+    try:
+        import cv2      # opencv-python-headless: 仅用于视频首帧缩略图
+        _CV2 = cv2
+    except Exception:
+        _CV2 = None
+    return _CV2
 
 NL = chr(10)            # 换行符(避免跨平台/PyInstaller 转义问题)
 
@@ -155,6 +172,7 @@ def _load_bg_pixmap(path, target_w=0, target_h=0):
 def _video_first_frame(path, max_w=0, max_h=0):
     """提取视频第一帧作为预览缩略图: OpenCV 解码 → BGR 转 QImage(必要时等比缩小到 max 上限)。
     未安装 OpenCV / 文件打不开 / 无帧时返回 None(调用方回退到"视频"占位符)。"""
+    cv2 = _get_cv2()
     if cv2 is None:
         return None
     cap = None
@@ -190,6 +208,7 @@ def _video_native_size(path):
     """返回视频原生分辨率 (w, h); 未装 OpenCV / 打不开 / 无尺寸返回 (0, 0)。
     用 OpenCV 提前问出真实分辨率: QtMultimedia 的 nativeSizeChanged 有时很晚才到(或个别
     后端一直不报), 先手动 seed 给渲染层, 保证视频从第一帧起就按 cover 铺满, 不会 letterbox。"""
+    cv2 = _get_cv2()
     if cv2 is None:
         return 0, 0
     cap = None
@@ -209,64 +228,139 @@ def _video_native_size(path):
                 pass
 
 
-# ---- 缩略图缓存: 键=(路径, mtime, 字节大小), 源文件增/删/改会自动失效 ----
-# 个性化弹窗每次打开/切换会重建全部预览格, 若无缓存就要重新解码所有图片和视频首帧(卡顿根因)。
-# 缓存由后台线程在进程打开后预生成(不阻塞主页面加载); 主线程仍可同步兜底解码并写入缓存。
-_THUMB_CACHE = {}
-_THUMB_LOCK = threading.Lock()      # 后台解码线程与主线程并发读写缓存时的互斥
-_THUMB_INFLIGHT = set()             # 正在被后台线程解码的壁纸(规范化绝对路径), 弹窗对它们只显示占位图
-_THUMB_MAX = 640            # 缩略图解码的最大边长(预览框仅 160x100, 留 4 倍裕量抗高 DPI)
+# ---- 缩略图: 解码后持久化保存到本地 Thumbnail 目录(磁盘), 不再常驻大内存缓存 ----
+# 生成一次落盘, 之后随时从磁盘读, 大幅降低常驻内存(旧实现是 512 张 QPixmap 全放在内存)。
+# 源壁纸增删改(路径/mtime 变化)会让缩略图自动失效, 下次访问时重新生成。
+# 内存只保留一个很小的 QPixmap 热缓存(上限 _INMEM_MAX), 装不下就从磁盘即时读。
+_THUMB_LOCK = threading.Lock()
+_INMEM_CACHE = OrderedDict()   # 内存 QPixmap 热缓存(有界 LRU)
+_INMEM_MAX = 48                # 热缓存上限: 只留最近打开/生成的几张, 避免撑爆内存
+_THUMB_INFLIGHT = set()        # 正在被后台线程生成缩略图的壁纸(规范化绝对路径)
+_THUMB_MAX = 640               # 缩略图解码/保存的最大边长(预览框仅 160x100, 留 4 倍裕量抗高 DPI)
 
 
-def _thumb_key(path):
-    """命中缓存的键: 文件不存在返回 None(不会缓存)"""
+def _norm(path):
+    return os.path.normcase(os.path.abspath(path)) if path else ""
+
+
+def _thumb_dir_for(path):
+    """缩略图目录: 壁纸目录的同级 Thumbnail(壁纸在 <base>/bg → <base>/Thumbnail)。
+    目录不存在则创建(磁盘缩略图落盘处)。"""
+    bg = os.path.dirname(path) if path else ""
+    if os.path.basename(bg).lower() == "bg":
+        base = os.path.dirname(bg)
+    else:
+        base = bg
+    d = os.path.join(base, "Thumbnail")
     try:
-        st = os.stat(path)
-        return (os.path.normcase(os.path.abspath(path)), st.st_mtime_ns, st.st_size)
+        os.makedirs(d, exist_ok=True)
+    except OSError as e:
+        print("创建缩略图目录失败:", d, repr(e))
+    return d
+
+
+def _thumb_rel(path):
+    """返回某壁纸对应的缩略图文件路径(按规范化绝对路径的 MD5 命名, 稳定、不依赖源文件名,
+    可安全容纳含特殊字符的壁纸名; 不含源 mtime/size, 内容变更时直接覆盖同名文件, 不留孤儿)。"""
+    h = hashlib.md5(_norm(path).encode("utf-8")).hexdigest()
+    d = _thumb_dir_for(path)
+    return os.path.join(d, h + ".jpg")
+
+
+def _thumb_fresh(tf, path):
+    """缩略图是否仍有效: 存在、非空、生成时间不早于源壁纸修改时间(源被改→自动失效重生成)。"""
+    try:
+        t = os.stat(tf)
     except OSError:
-        return None
-
-
-def _cache_get(key):
-    with _THUMB_LOCK:
-        return _THUMB_CACHE.get(key)
-
-
-def _cache_store(key, pix):
-    with _THUMB_LOCK:
-        if len(_THUMB_CACHE) > 512:      # 极简上限保护, 避免壁纸过多时缓存无限增长
-            _THUMB_CACHE.clear()
-        _THUMB_CACHE[key] = pix
-
-
-def _thumb_cached(path):
-    """该壁纸缩略图是否已入缓存(供后台线程跳过, 避免与主线程重复解码)"""
-    key = _thumb_key(path)
-    if key is None:
         return False
-    return _cache_get(key) is not None
+    if t.st_size <= 0:
+        return False
+    try:
+        src_mtime = os.path.getmtime(path)
+    except OSError:
+        return False
+    return t.st_mtime >= src_mtime
+
+
+def _thumb_file_for(path):
+    """返回 (缩略图文件路径, 是否有效未过期)。源文件读不到时返回 (None, False)。"""
+    try:
+        src = os.stat(path)
+    except OSError:
+        return None, False
+    tf = _thumb_rel(path)
+    try:
+        t = os.stat(tf)
+    except OSError:
+        fresh = False
+    else:
+        fresh = t.st_size > 0 and t.st_mtime >= src.st_mtime
+    return tf, fresh
+
+
+def _mem_get(path):
+    key = _norm(path)
+    with _THUMB_LOCK:
+        pix = _INMEM_CACHE.get(key)
+        if pix is not None:
+            _INMEM_CACHE.move_to_end(key)   # 触碰即置为最近使用
+        return pix
+
+
+def _mem_store(path, pix):
+    with _THUMB_LOCK:
+        key = _norm(path)
+        _INMEM_CACHE[key] = pix
+        _INMEM_CACHE.move_to_end(key)
+        while len(_INMEM_CACHE) > _INMEM_MAX:
+            _INMEM_CACHE.popitem(last=False)
 
 
 def _mark_inflight(path):
-    """标记某壁纸正由后台线程解码(弹窗对它们只显示占位图, 不重复同步解码)"""
-    if not path:
-        return
-    with _THUMB_LOCK:
-        _THUMB_INFLIGHT.add(os.path.normcase(os.path.abspath(path)))
+    if path:
+        with _THUMB_LOCK:
+            _THUMB_INFLIGHT.add(_norm(path))
 
 
 def _unmark_inflight(path):
-    if not path:
-        return
-    with _THUMB_LOCK:
-        _THUMB_INFLIGHT.discard(os.path.normcase(os.path.abspath(path)))
+    if path:
+        with _THUMB_LOCK:
+            _THUMB_INFLIGHT.discard(_norm(path))
 
 
 def _thumb_inflight(path):
     if not path:
         return False
     with _THUMB_LOCK:
-        return os.path.normcase(os.path.abspath(path)) in _THUMB_INFLIGHT
+        return _norm(path) in _THUMB_INFLIGHT
+
+
+def _save_thumb_file(path, img):
+    """把已解码的 QImage 保存为壁纸缩略图(jpg)落盘; 成功返回文件路径, 失败返回 None。
+    可在后台线程调用(QImage.save 不依赖 GUI 线程)。"""
+    try:
+        tf = _thumb_rel(path)
+        if not img.isNull() and img.save(tf, "JPG", 85):
+            return tf if os.path.isfile(tf) else None
+    except Exception as e:
+        print("保存壁纸缩略图失败:", path, repr(e))
+    return None
+
+
+def delete_thumb(path):
+    """删除壁纸缩略图: 移除磁盘文件 + 清理内存热缓存/后台标记(与 delete_wallpaper 联动)。"""
+    if not path:
+        return
+    n = _norm(path)
+    with _THUMB_LOCK:
+        _INMEM_CACHE.pop(n, None)
+        _THUMB_INFLIGHT.discard(n)
+    try:
+        tf = _thumb_rel(path)
+        if os.path.isfile(tf):
+            os.remove(tf)
+    except Exception:
+        pass
 
 
 def _decode_image_scaled(path):
@@ -284,44 +378,71 @@ def _decode_image_scaled(path):
         return None
 
 
-def _cached_thumb(path):
-    """取壁纸缩略图(QPixmap, 小图解码 + 线程安全缓存): 图片用 QImageReader 低分辨率解码并自动按 EXIF 校正,
-    视频用 OpenCV 首帧; 命中缓存直接返回, 不重复解码。失败/空路径返回空 QPixmap。
-    若后台预载尚未完成而命中不到, 会同步兜底解码一次并写入缓存(不阻塞主页面, 只可能短暂卡在弹窗构建)。"""
+def _cached_thumb(path, generate=True):
+    """取壁纸缩略图(QPixmap)。优先读磁盘缩略图文件(命中直接返回, 不重复解码):
+    - 内存热缓存命中 → 直接返回;
+    - 磁盘缩略图有效且 generate=True → 从磁盘加载并写入内存热缓存;
+    - 无有效缩略图且 generate=True → 同步解码源壁纸(图片用 QImageReader / 视频用 OpenCV 首帧)
+      生成并落盘(新增壁纸/缺失缩略图时由调用方保证补齐);
+    - 后台线程正在生成该壁纸 → 返回空 QPixmap(占位图, 完成后经 thumbReady 自动刷新)。
+    generate=False 仅用于判断是否有缩略图, 不触发解码。失败返回空 QPixmap。"""
     if not path:
         return QPixmap()
-    key = _thumb_key(path)
-    if key is None:
+    if not os.path.isfile(path):
         return QPixmap()
-    pix = _cache_get(key)
+    pix = _mem_get(path)
     if pix is not None:
         return pix
+    try:
+        tf, fresh = _thumb_file_for(path)
+    except Exception:
+        tf, fresh = None, False
+    if fresh and generate:
+        try:
+            if tf and os.path.isfile(tf):
+                pix = QPixmap(tf)                     # 从磁盘读已生成好的缩略图
+                if not pix.isNull():
+                    _mem_store(path, pix)
+                    return pix
+        except Exception:
+            pass
+    if not generate:
+        return QPixmap()
     if _thumb_inflight(path):
-        return QPixmap()      # 后台线程正在解码该壁纸: 先显示占位图, 完成后经 thumbReady 自动刷新
+        return QPixmap()      # 后台线程正在生成: 先显示占位图, 完成后 thumbReady 自动刷新
     pix = QPixmap()
+    img = None
     if _is_video_file(path):
-        img = _video_first_frame(path, 640, 400)
-        if img is not None and not img.isNull():
-            pix = QPixmap.fromImage(img)
+        img = _video_first_frame(path, _THUMB_MAX, _THUMB_MAX)
     else:
         img = _decode_image_scaled(path)
-        if img is not None and not img.isNull():
-            pix = QPixmap.fromImage(img)
-    _cache_store(key, pix)
+    if img is not None and not img.isNull():
+        _save_thumb_file(path, img)      # 落盘持久化
+        pix = QPixmap.fromImage(img)
+    _mem_store(path, pix)
     return pix
 
 
 def clear_thumb_cache():
-    """清空缩略图缓存(测试 / 极端场景用)"""
+    """清空内存热缓存与磁盘缩略图(测试 / 极端场景用)。"""
     with _THUMB_LOCK:
-        _THUMB_CACHE.clear()
+        keys = list(_INMEM_CACHE.keys())
+        _INMEM_CACHE.clear()
+    for k in keys:
+        try:
+            tf = _thumb_rel(k)
+            if os.path.isfile(tf):
+                os.remove(tf)
+        except Exception:
+            pass
 
 
 class _ThumbScanWorker(QObject):
-    """后台缩略图扫描任务(在独立 QThread 中运行): 逐张解码壁纸缩略图, 经队列信号把 QImage
-    送回主线程转成 QPixmap 写入缓存。解码全程在后台, 不影响主界面加载与响应。"""
+    """后台缩略图生成任务(在独立 QThread 中运行): 逐张检查壁纸缩略图, 缺失或过期的
+    直接在后台解码源壁纸(QImage)并保存到磁盘 Thumbnail 目录, 完成后发 ready(path)。
+    解码+落盘全程在后台, 不影响主界面加载与响应。"""
 
-    ready = pyqtSignal(str, object)     # (绝对路径, QImage 或 None)
+    ready = pyqtSignal(str)     # (规范化绝对路径) 该壁纸缩略图已生成到磁盘
     finished = pyqtSignal()
 
     def __init__(self, paths):
@@ -333,27 +454,30 @@ class _ThumbScanWorker(QObject):
         self._stop = True
 
     def run_preload(self):
-        """线程入口: 依次解码每个壁纸(已在缓存中的跳过), 完成后发 finished。"""
+        """线程入口: 依次补齐缺失/过期的壁纸缩略图, 完成后发 finished。"""
         try:
             for p in self._paths:
                 if self._stop:
                     break
                 try:
-                    if _thumb_cached(p):
-                        continue                      # 主线程已同步解码过, 跳过
+                    _, fresh = _thumb_file_for(p)
                 except Exception:
-                    pass
+                    fresh = False
+                if fresh:
+                    continue                     # 磁盘已有有效缩略图, 无需重生成
                 img = None
                 try:
-                    _mark_inflight(p)                   # 弹窗看到它时只显示占位图, 不重复解码
+                    _mark_inflight(p)            # 弹窗看到它时只显示占位图, 不重复同步解码
                     if _is_video_file(p):
-                        img = _video_first_frame(p, 640, 400)
+                        img = _video_first_frame(p, _THUMB_MAX, _THUMB_MAX)
                     else:
                         img = _decode_image_scaled(p)
-                    try:
-                        self.ready.emit(p, img)         # 队列投递 → 主线程 _ThumbManager._on_ready
-                    except Exception:
-                        pass
+                    if img is not None and not img.isNull():
+                        if _save_thumb_file(p, img):   # 落盘持久化
+                            try:
+                                self.ready.emit(_norm(p))   # 队列投递 → 主线程 _ThumbManager._on_ready
+                            except Exception:
+                                pass
                 finally:
                     _unmark_inflight(p)
         finally:
@@ -400,11 +524,17 @@ class _ThumbManager(QObject):
                     continue
         if not paths:
             return                                   # 无壁纸: 无需后台预载
-        # 先把整批壁纸标记为"后台正在解码": 这样即便预载刚启动用户就打开弹窗, 也不会在主线程重复
-        # 同步解码(显示占位图即可), 弹窗瞬时弹出, 缩略图随后台逐张完成实时补上。
+        # 把“缺少有效缩略图”的壁纸标记为“后台正在生成”: 这样即便预载刚启动用户就打开弹窗,
+        # 也不会在主线程重复同步解码(显示占位图即可), 弹窗瞬时弹出, 缩略图随后台逐张完成实时补上;
+        # 已在磁盘有有效缩略图的壁纸不标记, 弹窗直接从磁盘即时读, 无需占位。
         with _THUMB_LOCK:
             for p in paths:
-                _THUMB_INFLIGHT.add(os.path.normcase(os.path.abspath(p)))
+                try:
+                    _, fresh = _thumb_file_for(p)
+                except Exception:
+                    fresh = False
+                if not fresh:
+                    _THUMB_INFLIGHT.add(_norm(p))
         self._thread = QThread(self)
         self._worker = _ThumbScanWorker(paths)
         self._worker.moveToThread(self._thread)
@@ -419,17 +549,15 @@ class _ThumbManager(QObject):
         except Exception:
             pass
 
-    def _on_ready(self, path, qimage):
-        """主线程: 把后台解码的 QImage 转成 QPixmap 写入缓存, 并广播给已打开的缩略图格。"""
+    def _on_ready(self, path):
+        """主线程: 后台已把该壁纸缩略图落盘, 从磁盘读成 QPixmap 写入内存热缓存并广播给已打开的格子。"""
         try:
-            if qimage is None or qimage.isNull():
-                self.thumbReady.emit(os.path.normcase(os.path.abspath(path)), QPixmap())
-                return
-            key = _thumb_key(path)
-            if key is not None:
-                pix = QPixmap.fromImage(qimage)       # 转 QPixmap 必须在主线程
-                _cache_store(key, pix)
-                self.thumbReady.emit(os.path.normcase(os.path.abspath(path)), pix)
+            pix = QPixmap(_thumb_rel(path)) if path else QPixmap()
+            if pix.isNull() and path:
+                pix = _cached_thumb(path, generate=False)   # 兜底: 磁盘不可读则回退(不重编码)
+            if not pix.isNull():
+                _mem_store(path, pix)
+            self.thumbReady.emit(_norm(path), pix)
         except Exception:
             pass
 
@@ -458,6 +586,26 @@ class HeartbeatCircle(QWidget):
         self._bpm = 72.0                        # 心率（次/分钟）
         self._beat = 0.0                        # 心动周期相位 0~1（每跳归零）
 
+        # 配色(样式): 外圈/波形/脉冲环等蓝系主色, 由个性化弹窗里的样式配置驱动,
+        # 默认与“心跳外圈”默认样式(homebeat)一致 —— 120,185,245(#78B9F5)。
+        self._ring_color = QColor(120, 185, 245)
+
+        # 展示样式: heartbeat=心跳(默认) / snowflake=雪花。由 apply_wave_style 切换。
+        self._style = "heartbeat"
+        self._angle = 0.0               # 雪花/旋转元素的角度(度), 仅雪花样式运行时递增
+
+    def set_style(self, style):
+        """切换展示样式: heartbeat(心跳) / snowflake(雪花)。非法输入忽略。"""
+        if style in ("heartbeat", "snowflake"):
+            self._style = style
+            self.update()
+
+    def set_ring_color(self, color):
+        """设置心跳外圈/波形的主色(QColor), 重绘。非法输入忽略。"""
+        if color is not None and color.isValid():
+            self._ring_color = QColor(color)
+            self.update()
+
     def start_wave(self):
         self._running = True
         self._timer.start()
@@ -472,9 +620,13 @@ class HeartbeatCircle(QWidget):
 
     def _tick(self):
         dt = 1.0 / 30.0
-        self._beat += self._bpm / 60.0 * dt     # 72bpm → 每跳约 0.83 秒
-        if self._beat >= 1.0:
-            self._beat -= 1.0                   # 完成一跳，进入下一周期
+        if self._style == "snowflake":
+            # 雪花样式: 缓慢持续旋转(约 13.5°/秒), 使“雪花旋转”清晰可见
+            self._angle = (self._angle + 0.45) % 360.0
+        else:
+            self._beat += self._bpm / 60.0 * dt     # 72bpm → 每跳约 0.83 秒
+            if self._beat >= 1.0:
+                self._beat -= 1.0                   # 完成一跳，进入下一周期
         self.update()
 
     def _amplitude_at(self, fx):
@@ -522,39 +674,117 @@ class HeartbeatCircle(QWidget):
             r = base_r
 
         # 外圈柔光环：中间透明，仅边缘一圈柔光（不影响中间透视）
+        rc = self._ring_color
+        # 由主色派生: 柔光=主色偏亮, 波形主线/脉冲=主色加深, 保证样式配色统一
+        glow_c = QColor(min(255, rc.red() + 20), min(255, rc.green() + 20),
+                        min(255, rc.blue() + 20))
+        dark_c = QColor(max(0, rc.red() - 40), max(0, rc.green() - 40),
+                        max(0, rc.blue() - 40))
         painter.setPen(Qt.NoPen)
         glow = QRadialGradient(cx, cy, base_r * 1.2)
-        glow.setColorAt(0.0, QColor(70, 150, 255, 0))
-        glow.setColorAt(0.55, QColor(70, 150, 255, 0))
-        glow.setColorAt(0.85, QColor(70, 150, 255, 80))
-        glow.setColorAt(1.0, QColor(70, 150, 255, 0))
+        glow.setColorAt(0.0, QColor(glow_c.red(), glow_c.green(), glow_c.blue(), 0))
+        glow.setColorAt(0.55, QColor(glow_c.red(), glow_c.green(), glow_c.blue(), 0))
+        glow.setColorAt(0.85, QColor(glow_c.red(), glow_c.green(), glow_c.blue(), 80))
+        glow.setColorAt(1.0, QColor(glow_c.red(), glow_c.green(), glow_c.blue(), 0))
         painter.setBrush(glow)
         painter.drawEllipse(QRectF(cx - base_r * 1.2, cy - base_r * 1.2, base_r * 2.4, base_r * 2.4))
 
-        # 圆形：中间改成透明，仅保留边框描边
-        painter.setPen(QPen(QColor(120, 185, 245, 255), 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if self._style == "snowflake":
+            self._draw_snowflake(painter, cx, cy, r, rc, dark_c)
+        else:
+            # 圆形：中间改成透明，仅保留边框描边
+            painter.setPen(QPen(QColor(rc.red(), rc.green(), rc.blue(), 255), 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
+
+            # 心跳波形沿圆周波动：波峰外凸、波谷内凹，随每次心跳整体起伏一次
+            band_h = r * 0.16
+            if self._running:
+                band_h *= 1.0 + 0.35 * (1.0 - self._beat)   # 每次心跳时波形起伏一次
+            path = self._build_ecg_ring_path(cx, cy, r, band_h)
+            painter.setPen(QPen(QColor(dark_c.red(), dark_c.green(), dark_c.blue(), 80), 5.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPath(path)                  # 外晕（发光效果）
+            painter.setPen(QPen(QColor(dark_c.red(), dark_c.green(), dark_c.blue(), 235), 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPath(path)                  # 深色心电图主线
+
+            # 播放时：每跳向外扩散一圈透明脉冲环（心跳波动）
+            if self._running:
+                p = self._beat
+                ring_r = r * (1.0 + 0.30 * p)
+                painter.setPen(QPen(QColor(rc.red(), rc.green(), rc.blue(), int(150 * (1.0 - p))), 3.0))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawEllipse(QPointF(cx, cy), ring_r, ring_r)
+
+        painter.end()
+
+    def _draw_snowflake(self, painter, cx, cy, r, rc, dark_c):
+        """雪花样式：六臂雪花沿圆周铺开, 运行时整体缓慢旋转并向外扩散闪光。
+        - 六臂主骨 + 两侧分支(沿圆弧切线), 圆心留空(按钮内嵌);
+        - 每臂叶尖点一颗小“冰点”, 运行时随旋转错位, 使旋转清晰可见。"""
+        pen_w = max(2.5, r * 0.045)
+        base = self._angle
+
+        # 1) 主圆框(与心跳一致: 透明圆心)
+        painter.setPen(QPen(QColor(rc.red(), rc.green(), rc.blue(), 255), 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.setBrush(Qt.NoBrush)
         painter.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
 
-        # 心跳波形沿圆周波动：波峰外凸、波谷内凹，随每次心跳整体起伏一次
-        band_h = r * 0.16
-        if self._running:
-            band_h *= 1.0 + 0.35 * (1.0 - self._beat)   # 每次心跳时波形起伏一次
-        path = self._build_ecg_ring_path(cx, cy, r, band_h)
-        painter.setPen(QPen(QColor(20, 90, 200, 80), 5.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        painter.drawPath(path)                  # 外晕（发光效果）
-        painter.setPen(QPen(QColor(28, 90, 190, 235), 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        painter.drawPath(path)                  # 深蓝心电图主线
+        arms = 6
+        # 2) 六臂雪花主骨 + 分支(沿圆周展开)
+        painter.setPen(QPen(QColor(dark_c.red(), dark_c.green(), dark_c.blue(), 235), pen_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        for k in range(arms):
+            ang = base + (360.0 / arms) * k
+            rad = math.radians(ang)
+            # 主骨: 圆心→圆周 r*0.78
+            tip_x = cx + (r * 0.78) * math.cos(rad)
+            tip_y = cy + (r * 0.78) * math.sin(rad)
+            painter.drawLine(QPointF(cx, cy), QPointF(tip_x, tip_y))
+            # 两侧分支: 主骨中段分叉到圆周(像树杈)
+            mid = 0.55
+            mx = cx + (r * 0.78 * mid) * math.cos(rad)
+            my = cy + (r * 0.78 * mid) * math.sin(rad)
+            for s in (-1, 1):
+                sa = rad + math.radians(28.0 * s)
+                bl = r * 0.40
+                painter.drawLine(QPointF(mx, my),
+                                 QPointF(mx + bl * math.cos(sa), my + bl * math.sin(sa)))
 
-        # 播放时：每跳向外扩散一圈透明脉冲环（心跳波动）
+        # 3) 中心小六角(圆心中空区背景, 画小一圈)
+        hex_r = r * 0.42
+        ener_pen_w = max(1.5, r * 0.022)
+        painter.setPen(QPen(QColor(dark_c.red(), dark_c.green(), dark_c.blue(), 150), ener_pen_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        inner = QPainterPath()
+        for i in range(7):
+            a = math.radians(i * 60.0 + base)
+            px = cx + hex_r * math.cos(a)
+            py = cy + hex_r * math.sin(a)
+            if i == 0:
+                inner.moveTo(px, py)
+            else:
+                inner.lineTo(px, py)
+        painter.drawPath(inner)
+
+        # 4) 旋转可观测点: 6 个“冰点”随已旋转角错位(不跟主骨同步), 让旋转清晰可见
+        flake_pen = QPen(QColor(rc.red(), rc.green(), rc.blue(), 220), max(2.0, r * 0.03), Qt.SolidLine, Qt.RoundCap)
+        for i in range(6):
+            a = math.radians((i * 60.0) + base * 1.5)
+            fr = r * 0.30
+            fx = cx + fr * math.cos(a)
+            fy = cy + fr * math.sin(a)
+            painter.setPen(flake_pen)
+            painter.setBrush(QColor(rc.red(), rc.green(), rc.blue(), 230))
+            d = r * 0.05
+            painter.drawEllipse(QPointF(fx, fy), d, d)
+
+        # 5) 运行时: 向外扩散一圈旋转脉冲环(呼吸感)
         if self._running:
             p = self._beat
-            ring_r = r * (1.0 + 0.30 * p)
-            painter.setPen(QPen(QColor(40, 120, 255, int(150 * (1.0 - p))), 3.0))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawEllipse(QPointF(cx, cy), ring_r, ring_r)
-
-        painter.end()
+            if p > 0:
+                ring_r = r * (1.0 + 0.22 * p)
+                painter.setPen(QPen(QColor(rc.red(), rc.green(), rc.blue(), int(120 * (1.0 - p))), 3.0))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawEllipse(QPointF(cx, cy), ring_r, ring_r)
 
 
 class ToggleSwitch(QWidget):
@@ -625,19 +855,31 @@ class ImageReadyDialog(QDialog):
     """镜像传输完成弹窗：始终置顶提示。
 
     内容(自上而下):
-        1) 设备下拉框(位于自动升级上方) -- 占用设备来自 rdemp.get_own_machines(machinename)
-        2) 设备地址栏(仅地址)与属地栏(来自选中设备的 placename 字段)
+        1) 设备下拉框(位于自动升级上方) -- 占用设备来自 rdemp.get_own_machines(machinename),
+           支持手动输入目标 BMC 地址
+        2) 设备地址栏(可编辑,手动输入优先)与属地栏(来自选中设备的 placename 字段)
         3) 自动升级滑动开关 + 右侧“保留配置”滑动开关(默认开启)
         4) 定制下拉框 -- 数据来自 ipmi.json 的 customize(name)
-        5) CID 与账户密码栏 -- 展示选定制项的 cid / user / passwd
+        5) CID 栏(只读)与账号/密码栏(两个独立输入框, 支持手动输入, 或由定制/设备自动填入)
         6) 按钮: “确认升级” / “取消升级”(替代默认确定/取消)
+
+    手动输入记忆: 用户手动输入的设备地址/账号/密码会临时记录(类级变量, 会话内有效),
+    下次再弹升级窗时优先预填展示。
     """
+
+    # 上次手动输入的 设备地址/账号/密码(类级变量, 跨弹窗实例、会话内临时记忆;
+    # None 表示尚未手动输入过, "" 表示手动清空过)
+    last_manual_address = None
+    last_manual_user = None
+    last_manual_passwd = None
 
     def __init__(self, parent=None, conf=None, ipmi_conf=None):
         super().__init__(parent)
         self._conf = conf
         self._ipmi_conf = ipmi_conf
         self._devices = []
+        self._programmatic = 0   # 程序性 setText 计数, >0 时不把内容当手动输入记录
+        self._remembered_active = False  # 正在优先展示“上次手动输入的地址”时的状态标记
         self.setWindowTitle("镜像传输完成")
         self.setModal(True)
         # 始终置顶 + 对话框类型: 弹窗显示在最上层, 第一时间提示镜像已就绪
@@ -666,10 +908,9 @@ class ImageReadyDialog(QDialog):
         self.save_cfg_switch = ToggleSwitch()
         self.save_cfg_switch.setChecked(True, animate=False)   # 默认保留配置
 
-        # 设备地址栏(只读, 仅地址): 展示下拉框选中设备的地址
+        # 设备地址栏(可编辑): 展示下拉框选中设备的地址, 也允许手动输入/修改目标 BMC 地址
         self.device_address_line = QLineEdit()
-        self.device_address_line.setReadOnly(True)
-        self.device_address_line.setPlaceholderText("选中的设备地址")
+        self.device_address_line.setPlaceholderText("选择设备后自动填入, 也可手动输入地址")
 
         # 属地栏(只读): 展示选中设备的属地(来自 placename 字段)
         self.region_line = QLineEdit()
@@ -681,13 +922,16 @@ class ImageReadyDialog(QDialog):
         self.customize_combo = QComboBox()
         for item in self.customize:
             self.customize_combo.addItem(str(item.get("name", "")), item)
-        # CID 与账户密码栏(只读): 展示选定制项的 cid / user / passwd
+        # CID 与账户密码栏: 展示选定制项的 cid / user / passwd;
+        # 账号密码分成两个独立输入框: 账号栏与密码栏均可编辑,
+        # 支持手动输入, 也会由定制下拉(或设备数据)自动填入。
         self.cid_line = QLineEdit()
         self.cid_line.setReadOnly(True)
         self.cid_line.setPlaceholderText("CID")
-        self.cred_line = QLineEdit()
-        self.cred_line.setReadOnly(True)
-        self.cred_line.setPlaceholderText("账户 / 密码")
+        self.user_line = QLineEdit()
+        self.user_line.setPlaceholderText("选择定制后自动填入, 也可手动输入账号")
+        self.passwd_line = QLineEdit()
+        self.passwd_line.setPlaceholderText("选择定制后自动填入, 也可手动输入密码")
 
         form = QFormLayout()
         form.setSpacing(10)
@@ -703,10 +947,11 @@ class ImageReadyDialog(QDialog):
         auto_row.addWidget(QLabel("保留配置"))
         auto_row.addWidget(self.save_cfg_switch)
         form.addRow("自动升级", auto_row)
-        # 定制 / CID / 账户密码
+        # 定制 / CID / 账号 / 密码
         form.addRow("定制", self.customize_combo)
         form.addRow("CID", self.cid_line)
-        form.addRow("账户密码", self.cred_line)
+        form.addRow("账号", self.user_line)
+        form.addRow("密码", self.passwd_line)
 
         # 5) 按钮：确认升级 / 取消升级
         confirm_btn = QPushButton("确认升级")
@@ -724,7 +969,13 @@ class ImageReadyDialog(QDialog):
         self.device_combo.editTextChanged.connect(self._on_device_edit_changed)
         self.save_cfg_switch.toggled.connect(self._on_save_config_toggled)
         self.customize_combo.currentIndexChanged.connect(self._on_customize_changed)
+        # 记录用户对 设备地址/账号/密码 三个输入框的手动输入(供下次升级优先预填)
+        self.device_address_line.textChanged.connect(self._track_manual_input)
+        self.user_line.textChanged.connect(self._track_manual_input)
+        self.passwd_line.textChanged.connect(self._track_manual_input)
         self._on_customize_changed(self.customize_combo.currentIndex())
+        # 最后应用上次手动输入(优先于设备/定制自动填入)
+        self._apply_remembered_inputs()
 
         layout = QVBoxLayout(self)
         layout.setSpacing(14)
@@ -744,6 +995,8 @@ class ImageReadyDialog(QDialog):
 
         machines: 来自 rdemp.get_own_machines()(元素为 dict, 以 machinename 作为下拉项);
                   自动升级关闭或获取失败时传空列表 -> 设备栏置灰。
+        若用户此前手动输入过设备地址(会话内记忆), 会先把该地址并入下拉框并优先选中,
+        而不是留空——满足“手动输入过的地址加入下拉框并优先选中该设备”。
         """
         self.device_combo.clear()
         self._devices = []
@@ -753,12 +1006,41 @@ class ImageReadyDialog(QDialog):
                 self._devices.append(m)
                 self.device_combo.addItem(label, m)
             self.device_combo.setEnabled(self.auto_switch.isChecked())
-            self.device_combo.setCurrentIndex(0)
         else:
-            self.device_combo.addItem("（无占用设备）")
+            # 无占用设备: 有位手动输入过的地址时就不放占位项(直接展示该地址);
+            # 否则放占位项置灰
+            if not self._remembered_active:
+                self.device_combo.addItem("（无占用设备）")
             # 自动升级开启时仍允许手动输入目标地址(不强制依赖已获取设备)
             self.device_combo.setEnabled(self.auto_switch.isChecked())
+        # 上次手动输入过的地址: 并入下拉框并优先选中该设备
+        if self._remembered_active:
+            self._prioritize_manual_device(ImageReadyDialog.last_manual_address or "")
+        elif machines:
+            self.device_combo.setCurrentIndex(0)
         self.adjustSize()   # 设备下拉项较长时弹窗自动加宽, 保证标签不截断
+
+    def _prioritize_manual_device(self, manual):
+        """把上次手动输入的设备地址作为一条新设备并入下拉框并优先选中。
+
+        需求: 弹窗设备下拉数据来自 rdemp 获取的占用设备数组; 若用户此前手动修改过
+        设备地址(已临时缓存), 则在获取数组中新增一个元素——该元素设备名为空、
+        对应地址为缓存的地址——并让设备下拉框优先选中这条手动插入的设备。
+        下拉项显示该地址(设备名为空), 属地标记“手动输入”。"""
+        manual = (manual or "").strip()
+        if not manual or manual == "—":
+            return
+        self._programmatic += 1
+        try:
+            # 新增元素: 设备名为空(不显示名称), 地址=缓存的手动修改地址
+            synthetic = {"machinename": "", "name": "", "ipv4": manual,
+                         "placename": "手动输入"}
+            self._devices.append(synthetic)
+            self.device_combo.addItem(manual, synthetic)   # 下拉显示地址
+            idx = self.device_combo.findData(synthetic)
+            self.device_combo.setCurrentIndex(idx if idx >= 0 else len(self._devices) - 1)
+        finally:
+            self._programmatic -= 1
 
     def _on_auto_toggled(self, checked):
         """自动升级开关被用户切换：关闭时设备栏置灰不可选(仅视觉, 不触发网络请求)"""
@@ -774,7 +1056,12 @@ class ImageReadyDialog(QDialog):
         return ""
 
     def _on_device_changed(self, index):
-        """设备下拉框切换: 刷新设备地址栏(仅地址)与属地栏(来自 placename)"""
+        """设备下拉框切换: 刷新设备地址栏(仅地址)与属地栏(来自 placename)。
+        正在优先展示“上次手动输入的地址”时, 程序性变化(如 populate_devices 布局)
+        不覆盖该地址; 用户实际选择设备后解除记忆锁定并按所选设备刷新。"""
+        if self._remembered_active and self._programmatic:
+            return
+        self._remembered_active = False
         item = self.device_combo.itemData(index)
         addr = self._machine_field(item, ("ipv4", "ip", "address", "addr"))
         self.device_address_line.setText(addr or "—")
@@ -786,7 +1073,11 @@ class ImageReadyDialog(QDialog):
     def _on_device_edit_changed(self, text):
         """可编辑设备框内容变化: 输入内容命中已知设备时按设备同步地址/属地;
         未命中(手动输入的地址)则把输入内容当目标地址显示, 属地置 “—”。
-        升级/保留配置时以“手动输入地址优先”的 effective_bmc_address() 为准。"""
+        升级/保留配置时以“手动输入地址优先”的 effective_bmc_address() 为准。
+        程序性变化(如展示上次地址时清空下拉框)不覆盖该地址。"""
+        if self._remembered_active and self._programmatic:
+            return
+        self._remembered_active = False
         txt = (text or "").strip()
         for m in self._devices:
             label = str(m.get("machinename") or m.get("name") or "（未知名）")
@@ -806,16 +1097,53 @@ class ImageReadyDialog(QDialog):
             self.region_line.setText("—")
 
     def _on_customize_changed(self, index):
-        """定制下拉框切换: 刷新 CID 与账户密码栏(展示选定制项的 cid/user/passwd)"""
+        """定制下拉框切换: 刷新 CID 与账号/密码栏(展示选定制项的 cid/user/passwd)。
+        属于程序性填入, 不计入手动输入记录。"""
         item = self.customize_combo.itemData(index)
         cid = self._machine_field(item, ("cid",))
         user = self._machine_field(item, ("user", "username", "account"))
         passwd = self._machine_field(item, ("passwd", "password"))
         self.cid_line.setText(cid or "—")
-        if user or passwd:
-            self.cred_line.setText("%s / %s" % (user or "—", passwd or "—"))
-        else:
-            self.cred_line.setText("—")
+        self._programmatic += 1
+        try:
+            self.user_line.setText(user or "")
+            self.passwd_line.setText(passwd or "")
+        finally:
+            self._programmatic -= 1
+
+    def _track_manual_input(self, *_):
+        """用户手动编辑 设备地址/账号/密码 输入框时, 临时记录下当前值,
+        供下次镜像传输完成弹窗优先预填(见 _apply_remembered_inputs)。
+        程序性 setText(如设备/定制联动)通过 _programmatic 计数屏蔽, 不计入手动记录。"""
+        if self._programmatic:
+            return
+        addr = (self.device_address_line.text() or "").strip()
+        user = (self.user_line.text() or "").strip()
+        passwd = self.passwd_line.text() if self.passwd_line else ""
+        # 占位符 “—” 视为无效值; 空字符串表示用户主动清空
+        ImageReadyDialog.last_manual_address = addr if addr and addr != "—" else ""
+        ImageReadyDialog.last_manual_user = user
+        ImageReadyDialog.last_manual_passwd = passwd
+
+    def _apply_remembered_inputs(self):
+        """应用上次手动输入的 设备地址/账号/密码(优先于设备/定制自动填入),
+        实现“下次版本升级优先展示上次手动输入”。仅在记录非空时覆盖。
+        展示上次地址时, 让设备下拉框留空(不选中已知设备), 避免地址与设备下拉冲突。"""
+        self._programmatic += 1
+        try:
+            if ImageReadyDialog.last_manual_address:
+                self.device_address_line.setText(ImageReadyDialog.last_manual_address)
+                self._remembered_active = True
+                # 设备下拉框展示空白: 兼容 editable combo 清空选中项+编辑文本
+                self.device_combo.setCurrentIndex(-1)
+                self.device_combo.setEditText("")
+            if ImageReadyDialog.last_manual_user:
+                self.user_line.setText(ImageReadyDialog.last_manual_user)
+            if ImageReadyDialog.last_manual_passwd is not None:
+                self.passwd_line.setText(
+                    ImageReadyDialog.last_manual_passwd or "")
+        finally:
+            self._programmatic -= 1
 
     def _on_save_config_toggled(self, checked):
         """滑动“保留配置”开关: 向所选设备 BMC 上报保留配置。
@@ -823,18 +1151,18 @@ class ImageReadyDialog(QDialog):
         POST https://{bmc_ip}/redfish/v1/UpdateService/Actions/UpdateService.SaveConfiguration
         body: 开启 {"ConfigList":["Snmp","User","Network","Ntp","Sel","AuditLog","Bios"]}
               关闭 {"ConfigList":[]};
-        地址取设备下拉框选中设备(bmc_ip); 账户/密码取定制栏选中的定制项(user/passwd)。
+        地址取 effective_bmc_address(设备地址/设备下拉框, 可手动输入); 账户/密码取
+        _current_credentials(账户密码栏可手动输入, 回退定制项/设备 user/passwd)。
         """
         device = self.selected_device()
         ip = self.effective_bmc_address()
         if not ip:
             print("保留配置: 未获取到目标BMC地址, 跳过上报")
             return
-        # 账户/密码取定制栏选中项(ipmi.json customize 的 user/passwd)
-        cust = self.customize_combo.itemData(self.customize_combo.currentIndex())
-        user = self._machine_field(cust, ("user", "username", "account"))
-        passwd = self._machine_field(cust, ("passwd", "password"))
+        # 账户/密码优先取账户密码栏手动输入内容, 未输入时回退定制项/设备(user/passwd)
+        user, passwd = self._current_credentials()
         dname = self._machine_field(device, ("machinename", "name")) or ("手动输入" if device is None else ip)
+        cust = self.customize_combo.itemData(self.customize_combo.currentIndex())
         cname = self._machine_field(cust, ("name",)) or "—"
         try:
             rdemp.send_save_configuration(ip, user, passwd, keep=bool(checked), timeout=5)
@@ -870,10 +1198,13 @@ class ImageReadyDialog(QDialog):
         return self.auto_switch.isChecked()
 
     def effective_bmc_address(self):
-        """升级/保留配置实际使用的 BMC 地址(手动输入优先):
-        1) 可编辑设备框内手动输入的地址(未命中任何已知设备) → 直接用它;
-        2) 命中已知设备 → 用选中设备的 ipv4;
+        """升级/保留配置实际使用的 BMC 地址(可手动输入, 优先):
+        1) 设备地址栏手动输入/修改的地址(非占位符) → 直接用它;
+        2) 否则取可编辑设备框内容(选中已知设备取 ipv4, 手动输入的直接用);
         3) 都取不到时回退到设备地址栏内容; 无法确定返回 None。"""
+        manual = (self.device_address_line.text() or "").strip()
+        if manual and manual != "—":
+            return manual
         txt = (self.device_combo.currentText() or "").strip()
         if txt and txt not in ("（等待获取占用设备）", "（无占用设备）", "—"):
             for m in self._devices:
@@ -883,17 +1214,38 @@ class ImageReadyDialog(QDialog):
                     return ip if ip else txt
             # 未命中已知设备: 手动输入内容即为目标地址
             return txt
-        addr = (self.device_address_line.text() or "").strip()
-        return addr if addr and addr != "—" else None
+        return manual if manual and manual != "—" else None
+
+    def _current_credentials(self):
+        """当前确认的账户/密码(账号栏+密码栏两个独立输入框, 可手动输入, 优先):
+        1) 账号栏/密码栏手动输入的内容(非占位符) → 直接使用;
+        2) 否则取“定制”下拉选中项 user/passwd;
+        3) 仍取不到时回退到所选设备的账户密码字段。
+        返回 (username, password)。"""
+        user = (self.user_line.text() or "").strip()
+        passwd = self.passwd_line.text() if self.passwd_line else ""
+        if user or passwd:
+            return (user, passwd)
+        cust = self.customize_combo.itemData(self.customize_combo.currentIndex())
+        if cust:
+            user = self._machine_field(cust, ("user", "username", "account"))
+            passwd = self._machine_field(cust, ("passwd", "password"))
+            if user or passwd:
+                return (user, passwd)
+        device = self.selected_device()
+        if device:
+            user = self._machine_field(device, ("user", "username", "account"))
+            passwd = self._machine_field(device, ("passwd", "password"))
+            return (user, passwd)
+        return ("", "")
 
     def selected_bmc_info(self):
         """当前确认的 BMC 凭据: 返回 (bmc_ip, username, password)。
-        地址取 effective_bmc_address(手动输入优先/选中设备 ipv4),
-        账户/密码取自“定制”下拉项 user/passwd, 与“保留配置”上报同源。"""
+        地址取 effective_bmc_address(可手动输入/选中设备 ipv4),
+        账户/密码取 _current_credentials(账户密码栏可手动输入, 回退定制项/设备),
+        与“保留配置”上报同源。"""
         ip = self.effective_bmc_address()
-        cust = self.customize_combo.itemData(self.customize_combo.currentIndex())
-        user = self._machine_field(cust, ("user", "username", "account"))
-        passwd = self._machine_field(cust, ("passwd", "password"))
+        user, passwd = self._current_credentials()
         return (ip, user, passwd)
 
 
@@ -1136,6 +1488,27 @@ class VideoWallpaperView(QGraphicsView):
     def player(self):
         """暴露播放器(供主窗口查询状态/媒体时长等)"""
         return self._player
+
+    def set_rendering(self, enabled):
+        """前台渲染开关: 软件窗口在前台(最上层)时播放, 离开前台/被遮挡时暂停,
+        以降低 CPU/GPU 占用。只暂停/继续播放, 不重建媒体会话(重建会引入蓝屏竞态),
+        也不释放后端资源 —— 回到前台后原位置继续播。暂停时保留当前帧(不黑屏)。"""
+        if not self._loaded or not self._media_path:
+            return
+        try:
+            if enabled:
+                if self._player.state() != QMediaPlayer.PlayingState:
+                    self._player.play()
+            else:
+                # 仅暂停: 停掉 EndOfMedia 兜底定时器, 媒体会话/位置/画面帧都保留
+                try:
+                    self._loop_timer.stop()
+                except Exception:
+                    pass
+                if self._player.state() != QMediaPlayer.PausedState:
+                    self._player.pause()
+        except Exception as e:
+            print("视频壁纸: 切换渲染状态失败:", repr(e))
 
     # ---------------- 防闪遮罩(启动兜底帧 / 循环回跳过渡帧) ----------------
     def set_poster(self, pixmap):
@@ -1626,7 +1999,112 @@ class WallpaperDialog(QDialog):
         self._snap.setStyleSheet("color: #666;")
         root.addWidget(self._snap)
 
+        self._build_style_section(root)
+
         self.refresh_tiles()
+
+    def _build_style_section(self, root):
+        """个性化弹窗第二节：心跳“开始监控”样式与配色。
+        - 样式名称固定为 heartbeat(当前心跳外圈即默认样式);
+        - 监控按钮外圈/内圈颜色、“开始监控”文字颜色 各提供一个调色板按钮;
+        - 点“保存配色”写入 conf(json), 重启软件自动恢复。"""
+        conf = getattr(self.owner, "conf", None)
+
+        def cur(name, default):
+            if conf is None:
+                return default
+            return str(getattr(conf, name, default) or default)
+
+        outer = cur("wave_outer_color", "#8CC8FF")
+        inner = cur("wave_inner_color", "#78B9F5")
+        text = cur("wave_text_color", "#FFFFFF")
+        style_key = cur("wave_style", "heartbeat")      # heartbeat / snowflake
+
+        box = QGroupBox("心跳样式 · 监控按钮配色 (调整后点“保存”, 重启软件自动恢复)")
+        box.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; }")
+        v = QVBoxLayout(box)
+
+        # 样式选择器: 心跳(heartbeat) / 雪花(snowflake)
+        style_row = QHBoxLayout()
+        style_row.addWidget(QLabel("样式选择:"))
+        self.style_combo = QComboBox()
+        # 下拉项: (显示名, 内部key)。heartbeat 显示名由“heartbeat”改为“心跳”。
+        self._style_options = [("心跳", "heartbeat"), ("雪花", "snowflake")]
+        for disp, key in self._style_options:
+            self.style_combo.addItem(disp, key)
+        idx = next((i for i, (d, k) in enumerate(self._style_options)
+                    if k == style_key), 0)
+        self.style_combo.setCurrentIndex(idx)
+        self.style_combo.setToolTip("选择“开始监控”的展示样式")
+        style_row.addWidget(self.style_combo)
+        style_row.addStretch(1)
+        v.addLayout(style_row)
+
+        # 三个可调色的调色板按钮: 外圈 / 内圈 / 文字
+        self.color_buttons = {}
+        for key, label_text, default in (
+            ("outer", "监控按钮外圈颜色", outer),
+            ("inner", "监控按钮内圈颜色", inner),
+            ("text", "“开始监控”文字颜色", text),
+        ):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label_text + ":"))
+            btn = QPushButton()
+            btn.setFixedSize(48, 28)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn._hex = default.upper()
+            btn.setStyleSheet("background-color: %s; border: 1px solid #999; border-radius: 4px;" % btn._hex)
+            btn.setToolTip("点击打开调色板选择颜色")
+            btn.clicked.connect(lambda checked=False, k=key: self._pick_color(k))
+            self.color_buttons[key] = btn
+            row.addWidget(btn)
+            row.addStretch(1)
+            v.addLayout(row)
+
+        # 保存按钮 + 提示
+        save_row = QHBoxLayout()
+        btn_save = QPushButton("保存配色")
+        btn_save.setCursor(Qt.PointingHandCursor)
+        btn_save.clicked.connect(self._save_wave_style)
+        save_row.addWidget(btn_save)
+        self._style_hint = QLabel("")
+        self._style_hint.setStyleSheet("color: #2e7d32;")
+        save_row.addWidget(self._style_hint)
+        save_row.addStretch(1)
+        v.addLayout(save_row)
+
+        root.addWidget(box)
+
+    def _pick_color(self, key):
+        """打开调色板选择颜色, 更新对应色块按钮"""
+        btn = self.color_buttons[key]
+        current = QColor(getattr(btn, "_hex", "#ffffff"))
+        color = QColorDialog.getColor(current, self, "选择颜色")
+        if color.isValid():
+            hexv = color.name().upper()
+            btn._hex = hexv
+            btn.setStyleSheet("background-color: %s; border: 1px solid #999; border-radius: 4px;" % hexv)
+
+    def _save_wave_style(self):
+        """把弹窗里选的样式(心跳/雪花)与配色写入 conf(json), 并立即应用到当前界面"""
+        conf = getattr(self.owner, "conf", None)
+        if conf is None:
+            QMessageBox.warning(self, "提示", "配置文件未加载, 无法保存配色")
+            return
+        style_key = self.style_combo.currentData()
+        if style_key not in ("heartbeat", "snowflake"):
+            style_key = "heartbeat"
+        conf.wave_style = style_key
+        conf.wave_outer_color = self.color_buttons["outer"]._hex.upper()
+        conf.wave_inner_color = self.color_buttons["inner"]._hex.upper()
+        conf.wave_text_color = self.color_buttons["text"]._hex.upper()
+        try:
+            conf.update_wave_style_configure()
+        except Exception as e:
+            QMessageBox.warning(self, "提示", "保存配色失败: %s" % e)
+            return
+        self.owner.apply_wave_style()          # 立即应用到当前界面
+        self._style_hint.setText("已保存并应用 ✓")
 
     def refresh_tiles(self):
         """按壁纸目录内容重建 4 列网格(新增框 + 按时间排序的壁纸缩略图)"""
@@ -1745,6 +2223,11 @@ class WallpaperDialog(QDialog):
             QMessageBox.warning(self, "提示", "添加壁纸失败: %s" % e)
             return
         n = self.owner._wallpaper_index_of(dest)      # 拷贝后按时间排序的索引
+        # 新增壁纸: 立即生成并持久化缩略图(图片低分辨率解码 / 视频取首帧), 存入磁盘 Thumbnail 目录。
+        try:
+            _cached_thumb(dest, generate=True)
+        except Exception as e:
+            print("新增壁纸缩略图生成失败(不影响添加):", repr(e))
         typ = "视频" if ext in VIDEO_EXTS else "图片"
         idx_text = str(n) if n else "?"
         self._snap.setText("已新增%s壁纸: %s(索引 %s, 共 %d 个)"
@@ -1885,33 +2368,9 @@ class ManaWin(QWidget):
         self.btn_wave = QPushButton("开始监控")
         self.btn_wave.setFixedSize(140, 140)
         self.btn_wave.setCursor(Qt.PointingHandCursor)
-        # 圆形按钮：内部透明、边缘发蓝白光晕、文字白色
-        self.btn_wave.setStyleSheet(
-            "QPushButton {"
-            "  background: qradialgradient(cx:0.5, cy:0.5, radius:0.5,"
-            "    stop:0 rgba(120,185,245,0),"
-            "    stop:0.70 rgba(120,185,245,0),"
-            "    stop:0.85 rgba(120,185,245,55),"
-            "    stop:0.94 rgba(150,205,255,140),"
-            "    stop:1.0 rgba(120,185,245,0));"
-            "  border: 2.5px solid rgba(140,200,255,235);"
-            "  border-radius: 70px;"
-            "  color: #ffffff;"
-            "  font-size: 22px;"
-            "  font-weight: bold;"
-            "}"
-            "QPushButton:hover {"
-            "  border-color: rgba(180,220,255,255);"
-            "}"
-            "QPushButton:pressed {"
-            "  border-color: rgba(255,255,255,255);"
-            "  background: qradialgradient(cx:0.5, cy:0.5, radius:0.5,"
-            "    stop:0 rgba(140,200,255,0),"
-            "    stop:0.85 rgba(140,200,255,60),"
-            "    stop:0.94 rgba(170,215,255,170),"
-            "    stop:1.0 rgba(140,200,255,0));"
-            "}"
-        )
+        # 圆形按钮：内部透明、边缘发蓝白光晕、文字白色 —— 样式/配色由 apply_wave_style 驱动,
+        # 默认即“心跳外圈”样式(heartbeat), 源码里不再重复硬编码配色。
+        self.apply_wave_style()
         self.btn_wave.clicked.connect(self._toggle_wave)
         center_box.addWidget(self.btn_wave, alignment=Qt.AlignCenter)
         center_box.addStretch(1)
@@ -1922,6 +2381,74 @@ class ManaWin(QWidget):
         # 恢复上次保存的心跳球位置(conf.json wave-pos)，并安装“移动/调大小”事件过滤器
         self._restore_wave_pos()
         self._install_wave_drag()
+
+    def _qcolor(self, hexstr, default):
+        """解析 #RRGGBB → QColor, 非法回退 default"""
+        c = QColor(str(hexstr))
+        return c if c.isValid() else QColor(default)
+
+    def _lighten(self, c, amt):
+        """把 QColor 每个通道提亮 amt(0~255), 用于 hover/高亮派生色"""
+        return QColor(min(255, c.red() + amt), min(255, c.green() + amt),
+                      min(255, c.blue() + amt))
+
+    def _build_wave_btn_style(self, outer, inner, text):
+        """根据 外圈色/内圈色/文字色 生成“开始监控”圆形按钮的 QSS。
+        结构与默认蓝白光晕相同, 仅把三处主色参数化(倒角/字号/权重不变)。"""
+        def rg(c, a):
+            return "rgba(%d,%d,%d,%d)" % (c.red(), c.green(), c.blue(), int(a))
+        o, i, t = outer, inner, text
+        o_hi = self._lighten(o, 40)
+        i_hi = self._lighten(i, 30)
+        return (
+            "QPushButton {"
+            "  background: qradialgradient(cx:0.5, cy:0.5, radius:0.5,"
+            "    stop:0 " + rg(i, 0) + ","
+            "    stop:0.70 " + rg(i, 0) + ","
+            "    stop:0.85 " + rg(i, 55) + ","
+            "    stop:0.94 " + rg(i_hi, 140) + ","
+            "    stop:1.0 " + rg(i, 0) + ");"
+            "  border: 2.5px solid " + rg(o, 235) + ";"
+            "  border-radius: 70px;"
+            "  color: " + rg(t, 255) + ";"
+            "  font-size: 22px;"
+            "  font-weight: bold;"
+            "}"
+            "QPushButton:hover {"
+            "  border-color: " + rg(o_hi, 255) + ";"
+            "}"
+            "QPushButton:pressed {"
+            "  border-color: " + rg(QColor(255, 255, 255), 255) + ";"
+            "  background: qradialgradient(cx:0.5, cy:0.5, radius:0.5,"
+            "    stop:0 " + rg(o, 0) + ","
+            "    stop:0.85 " + rg(o, 60) + ","
+            "    stop:0.94 " + rg(o_hi, 170) + ","
+            "    stop:1.0 " + rg(o, 0) + ");"
+            "}"
+        )
+
+    def apply_wave_style(self):
+        """读取 conf 中的“心跳样式/配色”(wave-style / wave-outer-color / wave-inner-color /
+        wave-text-color), 应用到心跳外圈主色、展示样式与“开始监控”按钮(外圈/内圈/文字)。
+        取不到或非法时回退 heartbeat 默认蓝白配色。重启后由 conf 自动恢复。"""
+        conf = self.conf
+        outer = self._qcolor(getattr(conf, "wave_outer_color", "#8CC8FF") or "#8CC8FF", "#8CC8FF")
+        inner = self._qcolor(getattr(conf, "wave_inner_color", "#78B9F5") or "#78B9F5", "#78B9F5")
+        text  = self._qcolor(getattr(conf, "wave_text_color", "#FFFFFF") or "#FFFFFF", "#FFFFFF")
+        style = str(getattr(conf, "wave_style", "heartbeat") or "heartbeat").strip().lower()
+        if style not in ("heartbeat", "snowflake"):
+            style = "heartbeat"
+        if getattr(self, "wave", None) is not None:
+            try:
+                self.wave.set_style(style)
+                self.wave.set_ring_color(inner)
+            except Exception as e:
+                print("应用心跳外圈色/样式失败:", repr(e))
+        if getattr(self, "btn_wave", None) is not None:
+            try:
+                self.btn_wave.setStyleSheet(self._build_wave_btn_style(outer, inner, text))
+            except Exception as e:
+                print("应用心跳按钮样式失败:", repr(e))
 
     def _toggle_wave(self):
         """触发按钮：按下启动心跳波动 + FTP 文件变化监控，再按停止"""
@@ -2131,6 +2658,7 @@ class ManaWin(QWidget):
         except OSError as e:
             print("删除壁纸失败:", p, repr(e))
             return False
+        delete_thumb(p)                          # 联动删除该壁纸的磁盘缩略图与内存缓存
         if getattr(self, "_wallpaper_index", None) == index:
             self._wallpaper_index = 0      # 复位: 等待重新选中/下次启动回退默认
             # 选中的壁纸被删除: 同时清掉 conf 里的选择(序号+文件名), 避免重启后
@@ -2419,7 +2947,8 @@ class ManaWin(QWidget):
         dlg.exec_()
 
     def open_mirror_config_dialog(self):
-        """镜像配置按钮：弹出配置对话框（保存地址/监控路径/保存天数/每日数量/保存按钮）"""
+        """镜像配置按钮：弹出配置对话框（保存地址/监控路径/保存天数/每日数量/
+        镜像白名单列表(新增/修改/删除)/保存按钮）"""
         dlg = QDialog(self)
         dlg.setWindowTitle("镜像配置")
         dlg.setModal(True)
@@ -2476,7 +3005,32 @@ class ManaWin(QWidget):
         self.mirror_maxperday_line.setPlaceholderText("例如 5")
         form.addRow("每日最大保存数量", self.mirror_maxperday_line)
 
-        # 5) 保存按钮
+        # 5) 镜像白名单(image-watch): 展示/新增/修改/删除监控的文件名列表
+        #    数据来自 conf.image_watch(精确文件名), 保存时写回配置
+        self.mirror_watch_list = QListWidget()
+        self.mirror_watch_list.setSelectionMode(QListWidget.SingleSelection)
+        self.mirror_watch_list.setFixedHeight(160)
+        self._load_image_watch_items(conf)
+
+        # image-watch 管理按钮: 新增 / 修改 / 删除
+        watch_add_btn = QPushButton("新增")
+        watch_edit_btn = QPushButton("修改")
+        watch_del_btn = QPushButton("删除")
+        watch_add_btn.clicked.connect(self._add_image_watch_item)
+        watch_edit_btn.clicked.connect(self._edit_image_watch_item)
+        watch_del_btn.clicked.connect(self._delete_image_watch_item)
+        watch_btn_row = QHBoxLayout()
+        watch_btn_row.addStretch(1)
+        watch_btn_row.addWidget(watch_add_btn)
+        watch_btn_row.addWidget(watch_edit_btn)
+        watch_btn_row.addWidget(watch_del_btn)
+
+        watch_layout = QVBoxLayout()
+        watch_layout.addWidget(self.mirror_watch_list)
+        watch_layout.addLayout(watch_btn_row)
+        form.addRow("监控镜像", watch_layout)
+
+        # 6) 保存按钮
         save_btn = QPushButton("保存")
         save_btn.setFixedHeight(36)
         save_btn.clicked.connect(self._save_mirror_config)
@@ -2501,12 +3055,104 @@ class ManaWin(QWidget):
         self.conf.ftp_watch_path = self.mirror_watch_combo.currentText().strip()
         self.conf.storage_max_day = self.mirror_maxday_line.text().strip()
         self.conf.storage_max_perday = self.mirror_maxperday_line.text().strip()
+        # 把列表中的镜像白名单写回配置(去重、去空)
+        self.conf.image_watch = self._collect_image_watch_items()
         self.conf.update_scan_configure()
         # 把新路径/存储配置同步给后台监控线程: 路径变更时清空旧哈希、下载落盘走新目录
         if hasattr(self, "watch"):
             self.watch.update_watch_conf(self.conf)
         QMessageBox.information(self._mirror_dlg, "提示", "镜像配置保存成功")
         self._mirror_dlg.accept()
+
+    # ---- image-watch 镜像白名单(监控文件名)列表管理 ----
+    def _load_image_watch_items(self, conf):
+        """把 conf.image_watch 的条目填充到监控列表控件(带序号前缀)"""
+        watch = getattr(conf, "image_watch", None) or [] if conf else []
+        if isinstance(watch, str):
+            watch = [watch]
+        self.mirror_watch_list.clear()
+        for idx, name in enumerate(watch, 1):
+            name = str(name).strip()
+            if name:
+                self.mirror_watch_list.addItem("%d. %s" % (idx, name))
+
+    def _collect_image_watch_items(self):
+        """从监控列表控件收集去重、去空后的镜像文件名列表(去掉序号前缀)"""
+        items = []
+        for i in range(self.mirror_watch_list.count()):
+            text = self.mirror_watch_list.item(i).text()
+            # 去掉 "N. " 序号前缀
+            if ". " in text:
+                text = text.split(". ", 1)[1].strip()
+            text = text.strip()
+            if text and text not in items:
+                items.append(text)
+        return items
+
+    def _refresh_image_watch_list(self):
+        """按当前列表控件中的条目重写序号前缀(新增/修改/删除后保持编号连续)"""
+        names = self._collect_image_watch_items()
+        self.mirror_watch_list.clear()
+        for idx, name in enumerate(names, 1):
+            self.mirror_watch_list.addItem("%d. %s" % (idx, name))
+
+    def _add_image_watch_item(self):
+        """新增镜像文件名到监控列表"""
+        text, ok = QInputDialog.getText(self._mirror_dlg, "新增监控镜像",
+                                        "请输入监控的镜像文件名(精确匹配):")
+        if not ok:
+            return
+        name = text.strip()
+        if not name:
+            QMessageBox.warning(self._mirror_dlg, "提示", "镜像文件名不能为空")
+            return
+        items = self._collect_image_watch_items()
+        if name in items:
+            QMessageBox.warning(self._mirror_dlg, "提示", "该镜像文件名已存在")
+            return
+        items.append(name)
+        self.mirror_watch_list.addItem("%d. %s" % (len(items), name))
+
+    def _edit_image_watch_item(self):
+        """修改当前选中的镜像文件名"""
+        row = self.mirror_watch_list.currentRow()
+        if row < 0:
+            QMessageBox.warning(self._mirror_dlg, "提示", "请先选择一个要修改的镜像")
+            return
+        old_item = self.mirror_watch_list.item(row)
+        old_name = old_item.text().split(". ", 1)[1] if ". " in old_item.text() else old_item.text()
+        text, ok = QInputDialog.getText(self._mirror_dlg, "修改监控镜像",
+                                        "修改监控的镜像文件名:", text=old_name)
+        if not ok:
+            return
+        new_name = text.strip()
+        if not new_name:
+            QMessageBox.warning(self._mirror_dlg, "提示", "镜像文件名不能为空")
+            return
+        items = self._collect_image_watch_items()
+        if new_name in items:
+            QMessageBox.warning(self._mirror_dlg, "提示", "该镜像文件名已存在")
+            return
+        # 先更新列表项文本, 再重写序号(否则 _refresh 会从旧文本重新收集, 修改无效)
+        old_item.setText(new_name)
+        self._refresh_image_watch_list()
+        self.mirror_watch_list.setCurrentRow(row)
+
+    def _delete_image_watch_item(self):
+        """删除当前选中的镜像文件名"""
+        row = self.mirror_watch_list.currentRow()
+        if row < 0:
+            QMessageBox.warning(self._mirror_dlg, "提示", "请先选择一个要删除的镜像")
+            return
+        item = self.mirror_watch_list.item(row)
+        name = item.text()
+        ret = QMessageBox.question(self._mirror_dlg, "删除监控镜像",
+                                   "确定删除监控镜像:\n%s ?" % name,
+                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        self.mirror_watch_list.takeItem(row)
+        self._refresh_image_watch_list()
 
     def open_ftp_config_dialog(self):
         """ftp服务器按钮：弹出 FTP 服务器配置对话框"""
@@ -2886,6 +3532,25 @@ class ManaWin(QWidget):
             Qt.KeepAspectRatioByExpanding,  # 等比放大直至铺满整个窗口
             Qt.SmoothTransformation         # 平滑缩放
         )
+
+    def event(self, e):
+        # 前台/后台切换时, 同步视频壁纸渲染: 软件窗口不在最上层/失去焦点时暂停动画渲染,
+        # 降低 CPU/GPU; 回到最上层时恢复播放。
+        # Qt 中 WindowActivate/WindowDeactivate 走 event(), 不经过 changeEvent()。
+        t = e.type()
+        if t == QEvent.WindowActivate:
+            self._sync_video_rendering(True)
+        elif t == QEvent.WindowDeactivate:
+            self._sync_video_rendering(False)
+        return super().event(e)
+
+    def _sync_video_rendering(self, active):
+        """仅对 mp4 视频壁纸生效: 前台(active=True)恢复播放, 离开前台暂停渲染。"""
+        if not getattr(self, "_video_mode", False):
+            return
+        view = getattr(self, "_wallpaper_view", None)
+        if view is not None:
+            view.set_rendering(active)
 
     def resizeEvent(self, event):
         # 窗口大小变化时，按新尺寸自动重算背景图

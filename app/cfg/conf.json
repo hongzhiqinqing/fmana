@@ -7,15 +7,14 @@
     "storage-max-perday": "5",
     "storage-max-day": "4",
     "image-watch": [
-        "obmc-phosphor-image-g50.static.mtd.all.tar",
-        "obmc-phosphor-image-r6450h0zx.static.mtd.all.tar"
+        "*.static.mtd.all.tar"
     ],
-    "wallpaper-index": 10,
+    "wallpaper-index": 11,
     "wave-pos": [
-        385,
-        222
+        608,
+        204
     ],
-    "wave-size": 478,
+    "wave-size": 495,
     "auto-upgrade": true,
     "RD-address": "10.32.129.210",
     "RD-user": "katio_feng",
@@ -27,6 +26,10 @@
         }
     ],
     "RD-port": "3200",
-    "wallpaper-name": "【哲风壁纸】二次元-动漫-少女.mp4",
-    "wallpaper-fallback": "3.jpg"
+    "wallpaper-name": "【哲风壁纸】二次元-动态壁纸.mp4",
+    "wallpaper-fallback": "【哲风壁纸】二次元-动漫少女.jpg",
+    "wave-style": "heartbeat",
+    "wave-outer-color": "#73F1FF",
+    "wave-inner-color": "#78B9F5",
+    "wave-text-color": "#000000"
 }
