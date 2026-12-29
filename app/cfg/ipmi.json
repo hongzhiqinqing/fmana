@@ -1,78 +1,72 @@
 {
-    "customize" : [
+    "customize": [
         {
-            "name" : "默认NC",
-            "cid" : "S04",
-            "user" : "Admin",
-            "passwd" : "Admin@8000"
+            "name": "默认NC",
+            "cid": "S04",
+            "user": "Admin",
+            "passwd": "Admin@8000"
         },
         {
-            "name" : "默认kk",
-            "cid" : "C05",
-            "user" : "Admin",
-            "passwd" : "Admin@5000"
+            "name": "默认kk",
+            "cid": "C05",
+            "user": "Admin",
+            "passwd": "Admin@5000"
         },
         {
-            "name" : "百度NC",
-            "cid" : "B0X",
-            "user" : "ADMIN",
-            "passwd" : "ADMIN"
+            "name": "腾讯",
+            "cid": "T0S",
+            "user": "root",
+            "passwd": "root"
         },
         {
-            "name" : "百度KK",
-            "cid" : "B01",
-            "user" : "ADMIN",
-            "passwd" : "ADMIN"
+            "name": "阿里",
+            "cid": "A0A",
+            "user": "taobao",
+            "passwd": "9ijn0okm"
         },
         {
-            "name" : "腾讯",
-            "cid" : "T0S",
-            "user" : "root",
-            "passwd" : "root"
+            "name": "字节",
+            "cid": "B14",
+            "user": "vestack",
+            "passwd": "hsyQ@2022"
         },
         {
-            "name" : "阿里",
-            "cid" : "A0A",
-            "user" : "taobao",
-            "passwd" : "9ijn0okm"
+            "name": "京东",
+            "cid": "J01",
+            "user": "jdroot",
+            "passwd": "jCss%6!8"
         },
         {
-            "name" : "字节",
-            "cid" : "B14",
-            "user" : "vestack",
-            "passwd" : "hsyQ@2022"
+            "name": "小红书",
+            "cid": "X0G",
+            "user": "Admin",
+            "passwd": "Admin@2024"
         },
         {
-            "name" : "京东",
-            "cid" : "J01",
-            "user" : "jdroot",
-            "passwd" : "jCss%6!8"
+            "name": "新浪",
+            "cid": "X05",
+            "user": "SinaBMC",
+            "passwd": "SINA0bmc1PWD+"
         },
         {
-            "name" : "小红书",
-            "cid" : "X0G",
-            "user" : "Admin",
-            "passwd" : "Admin@2024"
-        },
-        {
-            "name" : "新浪",
-            "cid" : "X05",
-            "user" : "SinaBMC",
-            "passwd" : "SINA0bmc1PWD+"
+            "name": "百度",
+            "cid": "B0X",
+            "user": "ADMIN",
+            "passwd": "ADMIN"
         }
     ],
-    "commandline" : [
+    "commandline": [
         {
-            "desc" : "01 恢复出厂",
-            "raw" : "raw 0x3c 0x0f 0xff"
+            "desc": "01 恢复出厂",
+            "raw": "raw 0x3c 0x0f 0xff"
         },
         {
-            "desc" : "02 CID切换",
-            "raw" : "raw 0x3c 0xff 0x05"
+            "desc": "02 CID切换",
+            "raw": "raw 0x3c 0xff 0x05"
         },
         {
-            "desc" : "03 关闭smash",
-            "raw" : "raw 0x3a 0x55 0x00 0x01"
+            "desc": "03 关闭smash",
+            "raw": "raw 0x3a 0x55 0x00 0x01"
         }
     ]
 }

@@ -205,6 +205,9 @@ def start_upgrade(bmc_ip, username="", password="", body=None, timeout=REQUEST_T
             task_id = str(odata).rstrip("/").rsplit("/", 1)[-1]
     if not task_id:
         raise UpgradeError("开始升级响应未包含 Id 字段: %s" % (result,))
+    # [诊断] 打印 SimpleUpdate 响应与最终使用的任务 Id, 便于定位“升级进度获取不到”的原因
+    print("[升级诊断] SimpleUpdate 响应键: %s" % list(result.keys()))
+    print("[升级诊断] 提取的 task_id: %r (Id=%r, @odata.id=%r)" % (task_id, result.get("Id"), result.get("@odata.id")))
     return task_id
 
 
@@ -218,8 +221,13 @@ def poll_upgrade_progress(bmc_ip, username="", password="", task_id="", timeout=
     result = _https_json("GET", bmc_ip, TASK_PATH_PREFIX + str(task_id),
                          username, password, timeout=timeout)
     if not isinstance(result, dict):
+        # [诊断] 打印非对象返回, 便于定位进度获取不到的原因
+        print("[升级诊断] 任务 %s 返回非对象: %r" % (task_id, result))
         return None
     pct = result.get("PercentComplete")
+    # [诊断] 打印任务响应键与百分比, 便于定位“升级进度获取不到”的原因
+    print("[升级诊断] 任务 %s 响应键=%s PercentComplete=%r TaskState=%r" % (
+        task_id, list(result.keys()), result.get("PercentComplete"), result.get("TaskState")))
     if pct is None:
         return None
     try:

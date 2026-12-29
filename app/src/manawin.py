@@ -1,11 +1,13 @@
 from PyQt5.QtWidgets import QWidget, QLabel,QLineEdit,QTextEdit,QPushButton,QSizePolicy,QCheckBox,QScrollArea
 from PyQt5.QtWidgets import QVBoxLayout, QHBoxLayout, QFormLayout
+from PyQt5.QtWidgets import QStyle
 from PyQt5.QtWidgets import QDialog, QComboBox, QFileDialog, QMessageBox, QLayout
 from PyQt5.QtWidgets import QListWidget, QInputDialog
+from PyQt5.QtWidgets import QStyledItemDelegate, QListView
 from PyQt5.QtWidgets import QFrame, QGridLayout, QApplication, QGraphicsScene, QGraphicsView, QGraphicsPixmapItem
 from PyQt5.QtWidgets import QColorDialog, QGroupBox
 from PyQt5.QtCore import (QTimer,QElapsedTimer,Qt,QPointF,QSizeF,QRectF,QUrl,QPropertyAnimation,QEasingCurve,
-                          pyqtProperty,pyqtSignal,QObject,QEvent,QThread)
+                          pyqtProperty,pyqtSignal,QObject,QEvent,QThread,QPoint,QRect)
 from PyQt5.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QRadialGradient, QPainterPath, QImage, QPolygonF, QFont, QCursor, QImageReader
 # 视频壁纸: 用 QtMultimedia + QGraphicsVideoItem 直接渲染(系统硬件解码, CPU 占用低),
 # 不再用 OpenCV 在后台线程逐帧解码转 QImage。
@@ -1265,7 +1267,6 @@ class UpgradeCompleteDialog(QDialog):
         text = QLabel("升级完成，请等待BMC重启")
         text.setAlignment(Qt.AlignCenter)
         text.setFont(QFont("微软雅黑", 12))
-        text.setWordWrap(True)
 
         ok_btn = QPushButton("确定")
         ok_btn.setFixedSize(120, 34)
@@ -1976,9 +1977,15 @@ class WallpaperDialog(QDialog):
         root.setContentsMargins(16, 12, 16, 16)
         root.setSpacing(10)
 
-        tips = QLabel("壁纸设置：单击缩略图选中并应用 ▸ 双击放大预览 ▸ 右上角×删除 ▸ 点击“＋”新增壁纸(保留原文件名, 支持图片 / mp4 视频)")
+        # 壁纸预览用分组框框起来(与下方“心跳样式”分组框样式一致)
+        wallpaper_box = QGroupBox("壁纸")
+        wallpaper_box.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; }")
+        wv = QVBoxLayout(wallpaper_box)
+
+        tips = QLabel("壁纸设置：▸ 双击放大预览 ▸ 支持图片 / mp4视频")
+        tips.setContentsMargins(0, 20, 0, 8)
         tips.setWordWrap(True)
-        root.addWidget(tips)
+        wv.addWidget(tips)
 
         # 壁纸数量不限, 预览一行最多 4 个往下排 → 放入滚动区, 墙纸再多也不会撑破弹窗高度
         self.grid = QGridLayout()
@@ -1993,11 +2000,13 @@ class WallpaperDialog(QDialog):
         self.scroll.setMaximumHeight(440)            # 最多显示约 4 行, 多出的滚动查看
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setFrameShape(QFrame.NoFrame)
-        root.addWidget(self.scroll, 1)               # 拉伸比 1: 占满可用高度
+        wv.addWidget(self.scroll, 1)                 # 拉伸比 1: 占满可用高度
 
         self._snap = QLabel("")   # 状态提示(例如新增后显示当前壁纸索引)
         self._snap.setStyleSheet("color: #666;")
-        root.addWidget(self._snap)
+        wv.addWidget(self._snap)
+
+        root.addWidget(wallpaper_box)
 
         self._build_style_section(root)
 
@@ -2020,13 +2029,14 @@ class WallpaperDialog(QDialog):
         text = cur("wave_text_color", "#FFFFFF")
         style_key = cur("wave_style", "heartbeat")      # heartbeat / snowflake
 
-        box = QGroupBox("心跳样式 · 监控按钮配色 (调整后点“保存”, 重启软件自动恢复)")
+        box = QGroupBox("action样式")
         box.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; }")
         v = QVBoxLayout(box)
 
         # 样式选择器: 心跳(heartbeat) / 雪花(snowflake)
         style_row = QHBoxLayout()
         style_row.addWidget(QLabel("样式选择:"))
+        style_row.setContentsMargins(0, 20, 0, 8)
         self.style_combo = QComboBox()
         # 下拉项: (显示名, 内部key)。heartbeat 显示名由“heartbeat”改为“心跳”。
         self._style_options = [("心跳", "heartbeat"), ("雪花", "snowflake")]
@@ -2254,12 +2264,103 @@ class UpgradeProgressSignal(QObject):
         super().__init__(parent)
 
 
+class _IpmiCustomizeDelegate(QStyledItemDelegate):
+    """“常用”弹窗定制下拉框 item delegate:
+    - 普通行: 文字 + 最右侧一个 ×(点击删除该定制项);
+    - 最后一行: 居中的 “＋ 新增” (点击弹出新增对话框)。
+    """
+    X_SYMBOL = "✕"
+    MARGIN_R = 4          # × 距右边缘的留白
+    X_SIZE = 18           # × 的可点击区边长(方形)
+
+    def __init__(self, add_row_index, del_rows, parent=None):
+        super().__init__(parent)
+        self.add_row_index = add_row_index   # 最后一行 “新增” 所在行号
+        self.del_rows = set(del_rows)        # 可删除(普通定制)的行号集合
+
+    def x_rect_for(self, row_rect):
+        """按某行的可视矩形, 计算其右侧 × 的点击区矩形"""
+        return QRect(row_rect.right() - self.X_SIZE - self.MARGIN_R,
+                     row_rect.center().y() - self.X_SIZE // 2,
+                     self.X_SIZE, self.X_SIZE)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        # 背景: 选中高亮 / 否则用底色
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(option.rect, option.palette.highlight())
+        elif option.state & QStyle.State_MouseOver:
+            painter.fillRect(option.rect, QColor(230, 234, 240))
+        else:
+            painter.fillRect(option.rect, option.palette.base())
+
+        if index.row() == self.add_row_index:
+            # 新增行: 居中加粗
+            painter.setPen(option.palette.windowText().color())
+            f = QFont(option.font)
+            f.setBold(True)
+            painter.setFont(f)
+            painter.drawText(option.rect, Qt.AlignCenter, "＋ 新增")
+        else:
+            # 普通行: 左侧文字 + 右侧 ×
+            text_rect = option.rect.adjusted(8, 0, -(self.X_SIZE + self.MARGIN_R + 6), 0)
+            painter.setPen(option.palette.windowText().color())
+            text = index.data(Qt.DisplayRole)
+            if text is None:
+                text = ""
+            painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft,
+                             option.fontMetrics.elidedText(str(text), Qt.ElideRight, text_rect.width()))
+            painter.setPen(QColor(150, 152, 156))
+            painter.drawText(self.x_rect_for(option.rect), Qt.AlignCenter, self.X_SYMBOL)
+        painter.restore()
+
+
+class _IpmiCustomizeView(QListView):
+    """定制下拉框用的下拉列表视图: 拦截鼠标点击, 处理 “× 删除” 与 “新增” 行。"""
+
+    def __init__(self, delegate, on_delete, on_add, parent=None):
+        super().__init__(parent)
+        self._del = delegate
+        self._on_delete = on_delete   # 回调(row)
+        self._on_add = on_add         # 回调()
+
+    def mousePressEvent(self, event):
+        index = self.indexAt(event.pos())
+        if index.isValid():
+            row = index.row()
+            if row == self._del.add_row_index:
+                self._on_add()
+                event.accept()
+                return
+            row_rect = self.visualRect(index)
+            if row in self._del.del_rows and self._del.x_rect_for(row_rect).contains(event.pos()):
+                self._on_delete(row)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+
 class ManaWin(QWidget):
+    # 后台线程获取“占用设备”完成后回主线程的信号(元素为 dict, 同 rdemp.get_own_machines)
+    devices_fetched = pyqtSignal(list)
+    # 后台线程拉取 FTP 根目录路径列表完成后回主线程的信号(元素为路径字符串)
+    ftp_paths_fetched = pyqtSignal(list)
+
     def __init__(self):
         super().__init__()
         #self.init_splash_screen()
         self.initUI()
         self.init_msg_box()          # 镜像传输完成后的置顶提示弹窗
+        # 占用设备缓存: 进程启动后后台获取一次, 供“常用”弹窗顶部设备下拉框直接使用
+        self._own_machines = []
+        self._ipmi_fetch_cb = None   # 常用弹窗“刷新”回填回调(获取完成时在主线程调用)
+        self.devices_fetched.connect(self._on_devices_fetched)
+        # 进程启动后后台获取一次设备信息(不阻塞前台, 弹窗打开时直接用缓存, 无需再等网络)
+        self._start_device_fetch()
+        # FTP监控路径缓存: 进程启动后获取一次(镜像配置弹窗下拉框直接用缓存)
+        # 弹窗内“刷新”按钮可后台重新拉取
+        self._ftp_fetch_cb = None    # 镜像配置弹窗“刷新”回填回调(获取完成时在主线程调用)
+        self.ftp_paths_fetched.connect(self._on_ftp_paths_fetched)
         # 升级进度提示框(桌面右下角) + 跨线程进度信号(后台升级线程 → 主线程更新 UI)
         self.upgrade_toast = notice.ProgressToast()
         self.upgrade_sig = UpgradeProgressSignal(self)
@@ -2267,6 +2368,7 @@ class ManaWin(QWidget):
         self.upgrade_sig.percent.connect(self._on_upgrade_percent)
         self.upgrade_sig.upgrade_percent.connect(self._on_upgrade_upgrade_percent)
         self.upgrade_sig.error.connect(self._on_upgrade_error)
+        self._upgrade_complete_shown = False    # 升级完成提示是否已弹出(防重复/到100%再弹一次)
         # 后台预生成壁纸缩略图缓存: 进程打开后空闲时非阻塞进行, 不影响主页面加载速度
         QTimer.singleShot(300, self._start_thumb_preload)
         #sys.stdout = Stream(newText=self.onUpdateEdit)
@@ -2971,27 +3073,47 @@ class ManaWin(QWidget):
         storage_row.addWidget(storage_btn)
         form.addRow("镜像保存地址", storage_row)
 
-        # 2) FTP监控路径：下拉选择框（数据来自 self.ftp_path_list，可下拉选择也可手动输入）
-        #    每次打开弹窗都重新拉取 FTP 根目录, 保证新建/修改的监控目录可选
-        try:
-            self.ftp_path_list = sftp.load_ftp_path()
-        except Exception as e:
-            print("刷新FTP路径列表失败:", e)
+        # 2) FTP监控路径：下拉选择框(数据来自进程启动时缓存的 self.ftp_path_list,
+        #    可下拉选择也可手动输入) + 右侧刷新按钮(参考“常用”菜单设备下拉框刷新实现)
         self.mirror_watch_combo = QComboBox()
         self.mirror_watch_combo.setEditable(True)
         self.mirror_watch_combo.setInsertPolicy(QComboBox.NoInsert)
         if not getattr(self, "ftp_path_list", None):
             self.ftp_path_list = [""]
-        for item in self.ftp_path_list:
-            if item not in (self.mirror_watch_combo.itemText(i) for i in range(self.mirror_watch_combo.count())):
-                self.mirror_watch_combo.addItem(item)
         cur_watch = getattr(conf, "ftp_watch_path", "") if conf else ""
-        idx = self.mirror_watch_combo.findText(cur_watch)
-        if idx >= 0:
-            self.mirror_watch_combo.setCurrentIndex(idx)
-        elif cur_watch:
-            self.mirror_watch_combo.setEditText(cur_watch)
-        form.addRow("FTP监控路径", self.mirror_watch_combo)
+        self._repopulate_ftp_combo(self.mirror_watch_combo, self.ftp_path_list, cur_watch)
+
+        # 刷新按钮: 旋转箭头图标(取自 res/refresh.png), 无文字; 缩短宽度且高度与下拉框一致
+        self.ftp_refresh_btn = QPushButton()
+        _refresh_icon = self._res_path("refresh.png")
+        self.ftp_refresh_btn.setIcon(QIcon(_refresh_icon) if _refresh_icon else self._gray_refresh_icon())
+        self.ftp_refresh_btn.setToolTip("刷新FTP路径列表")
+        self.ftp_refresh_btn.setFixedWidth(32)   # 缩短按钮: 仅容纳图标
+        self.ftp_refresh_btn.setFixedHeight(self.mirror_watch_combo.sizeHint().height())
+        self.ftp_refresh_btn.setCursor(Qt.PointingHandCursor)
+        self.ftp_refresh_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #f2f4f7;
+                border: 1px solid #c9ced4;
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background-color: #e1e5ea;
+                border-color: #aab2bb;
+            }
+            QPushButton:pressed {
+                background-color: #d2d7dd;
+            }
+        """)
+        self.ftp_refresh_btn.clicked.connect(self._refresh_mirror_ftp_paths)
+        # 点击刷新的提示用轻量提示框(notice.Toast), 放在弹窗中间
+        self._ftp_refresh_toast = notice.Toast(self._mirror_dlg)
+
+        ftp_row = QHBoxLayout()
+        ftp_row.addWidget(self.mirror_watch_combo, 1)
+        ftp_row.addSpacing(3)                # 刷新按钮与下拉框之间的间隔
+        ftp_row.addWidget(self.ftp_refresh_btn)
+        form.addRow("FTP监控路径", ftp_row)
 
         # 3) 最大保存天数
         default_day = str(getattr(conf, "storage_max_day", "")) if conf else ""
@@ -3028,7 +3150,7 @@ class ManaWin(QWidget):
         watch_layout = QVBoxLayout()
         watch_layout.addWidget(self.mirror_watch_list)
         watch_layout.addLayout(watch_btn_row)
-        form.addRow("监控镜像", watch_layout)
+        form.addRow("文件匹配规则", watch_layout)
 
         # 6) 保存按钮
         save_btn = QPushButton("保存")
@@ -3045,6 +3167,53 @@ class ManaWin(QWidget):
         path = QFileDialog.getExistingDirectory(self._mirror_dlg, "选择镜像保存目录", start)
         if path:
             self.mirror_storage_line.setText(path)
+
+    def _repopulate_ftp_combo(self, combo, path_list, cur_watch):
+        """按给定路径列表重建 FTP监控路径下拉框, 并尽量恢复 cur_watch 为当前值"""
+        combo.blockSignals(True)
+        combo.clear()
+        for item in path_list:
+            if item not in (combo.itemText(i) for i in range(combo.count())):
+                combo.addItem(item)
+        if cur_watch:
+            idx = combo.findText(cur_watch)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            else:
+                combo.setEditText(cur_watch)
+        else:
+            if combo.count():
+                combo.setCurrentIndex(0)
+            else:
+                combo.setEditText("")
+        combo.blockSignals(False)
+
+    def _show_mirror_toast(self, message):
+        """在镜像配置弹窗正中间显示一条轻量提示框(notice.Toast)消息"""
+        toast = getattr(self, "_ftp_refresh_toast", None)
+        if toast is None:
+            return
+        toast.show_message(message)
+        dlg = getattr(self, "_mirror_dlg", None)
+        if dlg is not None:
+            tl = dlg.pos()
+            toast.move(tl.x() + dlg.width() // 2 - toast.width() // 2,
+                       tl.y() + dlg.height() // 2 - toast.height() // 2)
+
+    def _refresh_mirror_ftp_paths(self):
+        """镜像配置弹窗 “FTP监控路径” 刷新按钮: 后台重新拉取 FTP 根目录路径列表并回填下拉框"""
+        self._show_mirror_toast("正在刷新FTP路径列表..")
+        self._ftp_fetch_cb = self._mirror_ftp_paths_done
+        self._start_ftp_path_fetch()
+
+    def _mirror_ftp_paths_done(self, path_list):
+        """刷新完成后回填 “FTP监控路径” 下拉框(主线程执行)"""
+        combo = getattr(self, "mirror_watch_combo", None)
+        if combo is None:
+            return
+        cur = combo.currentText()
+        self._repopulate_ftp_combo(combo, path_list, cur)
+        self._show_mirror_toast("FTP路径列表已刷新")
 
     def _save_mirror_config(self):
         """镜像配置弹窗：保存按钮，写入配置文件并提示"""
@@ -3268,6 +3437,67 @@ class ManaWin(QWidget):
         QMessageBox.information(self._rd_dlg, "提示", "R&D EMP配置保存成功")
         self._rd_dlg.accept()
 
+    def _start_device_fetch(self):
+        """后台线程获取当前“占用设备”(登录 → get_own_machines → 退出登录)。
+
+        全程不阻塞前台(UI 线程照常响应用户)。完成后通过 devices_fetched 信号回到
+        主线程, 由 _on_devices_fetched 更新缓存; 若“常用”弹窗开着且有刷新回调,
+        则同时回填到弹窗的“设备”下拉框。
+        """
+        def worker():
+            conf = getattr(self, "conf", None)
+            machines = []
+            try:
+                rdemp.login(conf=conf)
+                machines = list(rdemp.get_own_machines(conf=conf))
+            except Exception as e:
+                print("获取占用设备失败:", e)
+            finally:
+                try:
+                    rdemp.logout(conf=conf)
+                except Exception:
+                    pass
+            # 跨线程信号: Qt 自动排队投递回主线程
+            self.devices_fetched.emit(machines)
+
+        t = threading.Thread(target=worker, name="DeviceFetch", daemon=True)
+        t.start()
+
+    def _on_devices_fetched(self, machines):
+        """主线程槽: 收到后台获取结果后更新缓存; 若“常用”弹窗正在等刷新结果则回填下拉框"""
+        self._own_machines = list(machines or [])
+        cb = self._ipmi_fetch_cb
+        self._ipmi_fetch_cb = None
+        if cb is not None:
+            cb(self._own_machines)
+
+    def _start_ftp_path_fetch(self):
+        """后台线程拉取 FTP 根目录路径列表(与“常用”设备刷新同款异步模式)。
+
+        全程不阻塞前台(UI 线程照常响应用户)。完成后通过 ftp_paths_fetched 信号回到
+        主线程, 由 _on_ftp_paths_fetched 更新缓存; 若镜像配置弹窗开着且有刷新回调,
+        则同时回填到弹窗的 “FTP监控路径” 下拉框。
+        """
+        def worker():
+            paths = []
+            try:
+                paths = list(sftp.load_ftp_path())
+            except Exception as e:
+                print("刷新FTP路径列表失败:", e)
+            # 跨线程信号: Qt 自动排队投递回主线程
+            self.ftp_paths_fetched.emit(paths)
+
+        t = threading.Thread(target=worker, name="FtpPathFetch", daemon=True)
+        t.start()
+
+    def _on_ftp_paths_fetched(self, paths):
+        """主线程槽: 收到后台 FTP 路径获取结果后更新缓存; 若镜像配置弹窗正在等刷新结果则回填下拉框"""
+        self.ftp_path_list = list(paths) or [""]
+        cb = self._ftp_fetch_cb
+        self._ftp_fetch_cb = None
+        if cb is not None:
+            cb(self.ftp_path_list)
+
     def open_ipmi_dialog(self):
         """常用按钮：弹出 IPMI 管理弹窗。
 
@@ -3294,33 +3524,24 @@ class ManaWin(QWidget):
             dlg.reject()
             return
 
-        # 0) 先获取当前占用设备(来源 RDM rdemp)，并用 logout 退出登录态
+        # 0) 设备数据来自进程启动时后台获取的缓存(self._own_machines, 见 _start_device_fetch),
+        #    打开弹窗不再同步等待网络; 需要最新数据可点本区域“刷新”按钮后台重新获取。
         conf = getattr(self, "conf", None)
-        self._own_machines = []
-        try:
-            rdemp.login(conf=conf)
-            self._own_machines = rdemp.get_own_machines(conf=conf)
-        except Exception as e:
-            detail = str(e)
-            if isinstance(e, rdemp.RdmError):
-                if e.status is not None:
-                    detail += " | status=%s" % e.status
-                body = (e.body or "").strip()
-                if body:
-                    detail += " | body=%s" % body[:200]
-            print("获取占用设备失败:", detail)
-            self._own_machines = []
-        finally:
-            try:
-                rdemp.logout(conf=conf)
-            except Exception:
-                pass
 
         form = QFormLayout()
         form.setSpacing(12)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
-        # 0) 顶部设备下拉框：以 machinename 显示当前占用设备
+        # 0) 设备 + 地址 放在同一个分组框内(界面上用框框起来)
+        dev_box = QGroupBox("设备信息")
+        dev_box.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; }")
+        dev_form = QFormLayout(dev_box)
+        dev_form.setSpacing(12)
+        # “设备”行上方留空约36
+        dev_form.setContentsMargins(8, 36, 8, 8)
+        dev_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+
+        # 0.1) 设备行: 下拉框(以 machinename 显示) + 刷新按钮(旋转箭头图标, 靠右) + 获取状态提示
         self.ipmi_device_combo = QComboBox()
         for m in self._own_machines:
             self.ipmi_device_combo.addItem(self._machine_display_name(m), m)
@@ -3330,24 +3551,69 @@ class ManaWin(QWidget):
         else:
             self.ipmi_device_combo.setCurrentIndex(0)
         self.ipmi_device_combo.currentIndexChanged.connect(self._ipmi_device_selected)
-        form.addRow("设备", self.ipmi_device_combo)
 
-        # 0.1) IP地址输入栏（发送时作为 ipmitool -H 参数；可手动输入）
+        # 刷新按钮: 旋转箭头图标(取自 res/refresh.png), 无文字; 缩短宽度且高度与下拉框一致
+        self.ipmi_refresh_btn = QPushButton()
+        _refresh_icon = self._res_path("refresh.png")
+        self.ipmi_refresh_btn.setIcon(QIcon(_refresh_icon) if _refresh_icon else self._gray_refresh_icon())
+        self.ipmi_refresh_btn.setToolTip("刷新设备信息")
+        self.ipmi_refresh_btn.setFixedWidth(32)   # 缩短按钮: 仅容纳图标
+        self.ipmi_refresh_btn.setFixedHeight(self.ipmi_device_combo.sizeHint().height())  # 高度与下拉框一致
+        self.ipmi_refresh_btn.setCursor(Qt.PointingHandCursor)
+        # 刷新按钮样式: 圆角浅底 + 悬停/按下高亮(与此前一致)
+        self.ipmi_refresh_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #f2f4f7;
+                border: 1px solid #c9ced4;
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background-color: #e1e5ea;
+                border-color: #aab2bb;
+            }
+            QPushButton:pressed {
+                background-color: #d2d7dd;
+            }
+        """)
+        self.ipmi_refresh_btn.clicked.connect(self._ipmi_refresh_devices)
+        # 点击刷新的提示改用轻量提示框(notice.Toast), 不在该行放常驻状态文字
+        self._ipmi_refresh_toast = notice.Toast(self._ipmi_dlg)
+
+        device_row = QHBoxLayout()
+        device_row.addWidget(self.ipmi_device_combo, 1)
+        device_row.addStretch(0)                # 把刷新按钮推到最右侧
+        device_row.addSpacing(3)                # 刷新按钮与设备下拉框之间的间隔(再缩小一半)
+        device_row.addWidget(self.ipmi_refresh_btn)
+        dev_form.addRow("设备", device_row)
+
+        # 0.2) IP地址输入栏（发送时作为 ipmitool -H 参数；可手动输入）
         self.ipmi_addr_line = QLineEdit()
         self.ipmi_addr_line.setPlaceholderText("例如 192.168.1.1")
-        form.addRow("地址", self.ipmi_addr_line)
+        # 设备下拉框高度与地址输入框高度保持一致
+        self.ipmi_device_combo.setFixedHeight(self.ipmi_addr_line.sizeHint().height())
+        dev_form.addRow("地址", self.ipmi_addr_line)
+        form.addRow(dev_box)
         # 有占用设备时默认选中第一台，地址栏同步填入其 ipv4
         if self.ipmi_device_combo.isEnabled():
             self._ipmi_device_selected(self.ipmi_device_combo.currentIndex())
 
-        # 1) 用户下拉框：数据来自 customize 的 name
-        self.ipmi_user_combo = QComboBox()
-        for item in customize:
-            self.ipmi_user_combo.addItem(str(item.get("name", "")), item)
-        self.ipmi_user_combo.setCurrentIndex(0)
-        form.addRow("用户", self.ipmi_user_combo)
+        # 1) 定制/用户/密码 放在同一个分组框内(界面上用框框起来)
+        user_box = QGroupBox("定制信息")
+        user_box.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; }")
+        user_form = QFormLayout(user_box)
+        user_form.setSpacing(12)
+        # “定制”行上方留空约36
+        user_form.setContentsMargins(8, 36, 8, 8)
+        user_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
-        # 选中用户后展示 cid / 用户 / 密码
+        # 1.1) 定制下拉框: 数据来自 customize 的 name; 每行右侧 × 可删除, 最底行 “新增”
+        self.ipmi_user_combo = QComboBox()
+        self._ipmi_user_delegate = None
+        self._ipmi_user_view = None
+        self._ipmi_rebuild_user_combo()
+        user_form.addRow("定制", self.ipmi_user_combo)
+
+        # 选中定制后展示 cid / 用户 / 密码
         self.ipmi_cid_line = QLineEdit()
         self.ipmi_cid_line.setReadOnly(True)
         self.ipmi_show_user_line = QLineEdit()
@@ -3355,10 +3621,12 @@ class ManaWin(QWidget):
         self.ipmi_show_passwd_line = QLineEdit()
         self.ipmi_show_passwd_line.setReadOnly(True)
         self.ipmi_show_passwd_line.setEchoMode(QLineEdit.Normal)  # 密码明文可见
-        form.addRow("CID", self.ipmi_cid_line)
-        form.addRow("用户", self.ipmi_show_user_line)
-        form.addRow("密码", self.ipmi_show_passwd_line)
+        user_form.addRow("CID", self.ipmi_cid_line)
+        user_form.addRow("用户", self.ipmi_show_user_line)
+        user_form.addRow("密码", self.ipmi_show_passwd_line)
         self.ipmi_user_combo.currentIndexChanged.connect(self._ipmi_user_selected)
+
+        form.addRow(user_box)
 
         # 空一段距离
         form.addRow("", QLabel(""))
@@ -3395,6 +3663,64 @@ class ManaWin(QWidget):
 
         dlg.setLayout(form)
         dlg.exec_()
+
+    def _show_ipmi_toast(self, message):
+        """在“常用”弹窗正中间显示一条轻量提示框(notice.Toast)消息。
+
+        notice.Toast.show_message 默认定位在父对象底部, 这里额外把它移到弹窗中央。
+        """
+        toast = getattr(self, "_ipmi_refresh_toast", None)
+        if toast is None:
+            return
+        toast.show_message(message)
+        dlg = getattr(self, "_ipmi_dlg", None)
+        if dlg is not None:
+            tl = dlg.pos()   # 顶层弹窗的全局坐标
+            toast.move(tl.x() + dlg.width() // 2 - toast.width() // 2,
+                       tl.y() + dlg.height() // 2 - toast.height() // 2)
+
+    def _ipmi_refresh_devices(self):
+        """“常用”弹窗“设备”行“刷新”按钮：后台重新获取占用设备并提示“正在获取设备信息..”。
+
+        不阻塞前台; 提示信息用轻量提示框(notice.Toast)居中展示, 获取完成后由
+        _on_devices_fetched 回调 _ipmi_on_fetch_done 回填下拉框并提示“设备信息刷新完成”。
+        """
+        self._show_ipmi_toast("正在获取设备信息..")
+        self._ipmi_fetch_cb = self._ipmi_on_fetch_done
+        self._start_device_fetch()
+
+    def _ipmi_on_fetch_done(self, machines):
+        """刷新完成后回填“设备”下拉框(主线程执行); 无占用设备时置灰并提示可手动输入。
+        回填完成后在弹窗中间提示“设备信息刷新完成”。"""
+        if not hasattr(self, "ipmi_device_combo"):
+            return
+        self.ipmi_device_combo.clear()
+        machines = list(machines or [])
+        for m in machines:
+            self.ipmi_device_combo.addItem(self._machine_display_name(m), m)
+        if self.ipmi_device_combo.count() == 0:
+            self.ipmi_device_combo.addItem("（无占用设备，可手动输入IP）")
+            self.ipmi_device_combo.setEnabled(False)
+            if hasattr(self, "ipmi_addr_line"):
+                self.ipmi_addr_line.clear()
+        else:
+            self.ipmi_device_combo.setEnabled(True)
+            self.ipmi_device_combo.setCurrentIndex(0)
+        self._show_ipmi_toast("设备信息刷新完成")
+
+    def _gray_refresh_icon(self):
+        """生成灰色的刷新(旋转箭头)图标。
+
+        取系统标准刷新图标, 用 CompositionMode_SourceIn 把非透明像素统一染成灰色,
+        返回用于按钮的 QIcon。
+        """
+        pix = self.style().standardIcon(QStyle.SP_BrowserReload).pixmap(16, 16)
+        tinted = pix.copy()
+        painter = QPainter(tinted)
+        painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        painter.fillRect(tinted.rect(), QColor("#6b7280"))
+        painter.end()
+        return QIcon(tinted)
 
     def _machine_display_name(self, m):
         """设备下拉框显示名：优先 machinename，兜底兼容 machine_name/host/name"""
@@ -3433,6 +3759,114 @@ class ManaWin(QWidget):
         self.ipmi_show_passwd_line.setText(str(item.get("passwd", "")))
         # 命令为 CID切换 时 cid 参与 raw 拼接，需随用户切换刷新展示
         self._ipmi_refresh_raw()
+
+    def _ipmi_rebuild_user_combo(self):
+        """重建定制下拉框(初始打开 / 删除 / 新增后调用)。
+        数据源: self.ipmi_conf.customize; 末尾追加一行无数据的 “新增” sentinel 行。
+        delegate/view 首次创建后复用, 仅刷新行号状态。
+        """
+        combo = self.ipmi_user_combo
+        combo.blockSignals(True)
+        combo.clear()
+        cust = getattr(getattr(self, "ipmi_conf", None), "customize", []) or []
+        for item in cust:
+            combo.addItem(str(item.get("name", "")), item)
+        combo.addItem("")                    # “新增” sentinel 行(无 itemData, 不与实际定制冲突)
+        add_row_index = combo.count() - 1
+        del_rows = set(range(add_row_index))
+        if self._ipmi_user_delegate is None:
+            self._ipmi_user_delegate = _IpmiCustomizeDelegate(add_row_index, del_rows)
+            self._ipmi_user_view = _IpmiCustomizeView(
+                self._ipmi_user_delegate,
+                self._ipmi_on_user_delete,
+                self._ipmi_on_user_add,
+                parent=combo,
+            )
+            combo.setView(self._ipmi_user_view)
+            combo.setItemDelegate(self._ipmi_user_delegate)
+        else:
+            self._ipmi_user_delegate.add_row_index = add_row_index
+            self._ipmi_user_delegate.del_rows = del_rows
+        combo.blockSignals(False)
+        if add_row_index > 0:
+            combo.setCurrentIndex(0)
+        else:
+            # 无任何定制项: 只余 “新增” sentinel 行, 同时清空展示栏
+            for line in (getattr(self, "ipmi_cid_line", None),
+                         getattr(self, "ipmi_show_user_line", None),
+                         getattr(self, "ipmi_show_passwd_line", None)):
+                if line is not None:
+                    line.clear()
+
+    def _ipmi_on_user_delete(self, row):
+        """定制下拉框某行右侧 × 被点击: 确认后从 ipmi.json 的 customize 删除并重建下拉框"""
+        conf = getattr(self, "ipmi_conf", None)
+        cust = getattr(conf, "customize", []) if conf else []
+        if row < 0 or row >= len(cust):
+            return
+        item = cust[row]
+        name = str(item.get("name", "")) or "<无名称>"
+        ret = QMessageBox.question(self._ipmi_dlg, "提示",
+                                   "是否删除该定制信息 “%s”?" % name,
+                                   QMessageBox.Yes | QMessageBox.No,
+                                   QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        del cust[row]
+        if conf is not None:
+            conf.update_customize_configure()
+        self._ipmi_rebuild_user_combo()
+
+    def _ipmi_on_user_add(self):
+        """定制下拉框 “新增” 行被点击: 弹出四行输入框(定制/CID/用户/密码), 保存到 ipmi.json 的 customize"""
+        conf = getattr(self, "ipmi_conf", None)
+        if conf is None:
+            QMessageBox.warning(self._ipmi_dlg, "提示", "IPMI配置未加载，无法保存新增定制信息")
+            return
+        dlg = QDialog(self._ipmi_dlg)
+        dlg.setWindowTitle("新增定制信息")
+        dlg.setModal(True)
+        form = QFormLayout(dlg)
+        form.setSpacing(10)
+        name_edit = QLineEdit(); name_edit.setPlaceholderText("定制名称")
+        cid_edit = QLineEdit();  cid_edit.setPlaceholderText("CID")
+        user_edit = QLineEdit(); user_edit.setPlaceholderText("用户")
+        pass_edit = QLineEdit(); pass_edit.setPlaceholderText("密码")
+        form.addRow("定制", name_edit)
+        form.addRow("CID", cid_edit)
+        form.addRow("用户", user_edit)
+        form.addRow("密码", pass_edit)
+        btns = QHBoxLayout()
+        cancel_btn = QPushButton("取消")
+        save_btn = QPushButton("保存")
+        save_btn.setDefault(True)
+        btns.addStretch(1)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(save_btn)
+        form.addRow(btns)
+        saved = {"ok": False}
+        def on_save():
+            name = name_edit.text().strip()
+            cid = cid_edit.text().strip()
+            user = user_edit.text().strip()
+            passwd = pass_edit.text().strip()
+            if not name:
+                QMessageBox.warning(dlg, "提示", "定制名称不能为空")
+                return
+            conf.customize.append({"name": name, "cid": cid, "user": user, "passwd": passwd})
+            conf.update_customize_configure()
+            self._ipmi_rebuild_user_combo()
+            # 选中刚新增的那一项(最后一个实际定制项)
+            add_row = self.ipmi_user_combo.count() - 1
+            if add_row - 1 >= 0:
+                self.ipmi_user_combo.setCurrentIndex(add_row - 1)
+            saved["ok"] = True
+            dlg.accept()
+        save_btn.clicked.connect(on_save)
+        cancel_btn.clicked.connect(dlg.reject)
+        dlg.exec_()
+        if saved["ok"]:
+            self._show_ipmi_toast("新增定制信息成功")
 
     def _ipmi_cmd_selected(self, index):
         """命令下拉框变化：按所选命令刷新 raw 文本框内容（CID切换时拼接 cid 的 ASCII 码 + 5 个 0）"""
@@ -3952,6 +4386,12 @@ class ManaWin(QWidget):
         if not image_path:
             print("升级: 镜像本地文件不存在, 跳过镜像上传")
             return
+        # 每次新升级都重置“完成提示已弹出”标记, 并清零两条进度条,
+        # 保证上一次升级结束(提示框已隐藏、进度已归零)后, 本次/后续升级的
+        # “升级进度达10%→隐藏提示框→弹出完成提示→进度重置为0”逻辑能再次正常触发。
+        self._upgrade_complete_shown = False
+        self.upgrade_toast.set_upload_progress(0)
+        self.upgrade_toast.set_upgrade_progress(0)
         t = threading.Thread(
             target=self._run_upgrade_worker,
             args=(ip, user, passwd, image_path, self.upgrade_sig),
@@ -3984,16 +4424,15 @@ class ManaWin(QWidget):
             sig.stage.emit("升级失败")
 
     def _on_upgrade_stage(self, stage):
-        """主线程槽: 更新右下角提示框描述; 上传/升级中显示, 完成/失败延时自动隐藏;
-        升级完成时额外模态弹出“升级完成，请等待BMC重启”置顶提示。"""
+        """主线程槽: 仅更新右下角提示框描述与显隐(上传/升级中显示, 完成/失败延时自动隐藏)。
+        “升级完成，请等待BMC重启”弹窗只在升级进度达到10%时由 _on_upgrade_upgrade_percent 弹出,
+        这里不再兜底弹窗 —— 否则任务提前被判定结束(进度可能仍为0/很低)时会误报升级成功。"""
         toast = self.upgrade_toast
         toast.set_stage(stage)
         if stage in ("上传固件中", "升级中"):
             toast.show_toast()
         elif "失败" in stage or "完成" in stage:
             QTimer.singleShot(5000, toast.hide_toast)
-        if stage == "升级完成":
-            self._show_upgrade_complete_dialog()
 
     def _show_upgrade_complete_dialog(self):
         """升级完成置顶弹窗: 模态显示在最上层, 提示等待 BMC 重启"""
@@ -4005,8 +4444,16 @@ class ManaWin(QWidget):
         self.upgrade_toast.set_upload_progress(value)
 
     def _on_upgrade_upgrade_percent(self, value):
-        """主线程槽: 刷新右下角提示框固件刷写进度条"""
+        """主线程槽: 刷新右下角提示框固件刷写进度条。
+        升级(刷写)进度首次达到 10% 即视为升级完成: 隐藏右下角升级提示框,
+        把上传固件进度与升级进度重置为 0, 并弹出“升级完成，请等待BMC重启”置顶提示。"""
         self.upgrade_toast.set_upgrade_progress(value)
+        if not self._upgrade_complete_shown and value >= 100:
+            self._upgrade_complete_shown = True
+            self.upgrade_toast.hide_toast()                  # 升级提示框消失
+            self.upgrade_toast.set_upload_progress(0)        # 重置上传固件进度为 0
+            self.upgrade_toast.set_upgrade_progress(0)       # 重置升级进度为 0
+            self._show_upgrade_complete_dialog()             # 弹出完成提示
 
     def _on_upgrade_error(self, detail):
         """主线程槽: 固件上传/升级失败 → 置顶模态弹窗, 提示“升级失败”并展示失败响应数据"""
