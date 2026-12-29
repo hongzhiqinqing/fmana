@@ -1,4 +1,4 @@
-from PyQt5.QtWidgets import QWidget, QLabel,QLineEdit,QTextEdit,QPushButton,QSizePolicy,QCheckBox,QScrollArea
+from PyQt5.QtWidgets import QWidget, QLabel,QLineEdit,QTextEdit,QPushButton,QSizePolicy,QCheckBox,QScrollArea,QRadioButton,QButtonGroup
 from PyQt5.QtWidgets import QVBoxLayout, QHBoxLayout, QFormLayout
 from PyQt5.QtWidgets import QStyle
 from PyQt5.QtWidgets import QDialog, QComboBox, QFileDialog, QMessageBox, QLayout
@@ -1316,6 +1316,225 @@ class UpgradeFailedDialog(QDialog):
         layout.addWidget(ok_btn, alignment=Qt.AlignCenter)
 
 
+class CvVideoWallpaperView(QWidget):
+    """CPU 渲染的视频壁纸层(QWidget 纯软件渲染): 用 OpenCV 逐帧解码 + QImage 上屏。
+
+    与 GPU 模式(VideoWallpaperView, QtMultimedia 硬件解码)完全独立的渲染组件, 不共用
+    任何媒体会话/QGraphicsVideoItem。接口与 VideoWallpaperView 对齐, 主窗口通过
+    _wallpaper_view 统一操作。信号: errorOccurred(str) / mediaReady()。
+    """
+
+    errorOccurred = pyqtSignal(str)   # 播放失败, 携带错误描述
+    mediaReady = pyqtSignal()         # 媒体已可播放(取消主窗口“超时未出画面”看门狗)
+
+    _FPS = 30
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAutoFillBackground(False)
+        self._cv2 = None
+        self._cap = None
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(False)
+        self._timer.setInterval(max(1, int(1000.0 / self._FPS)))
+        self._timer.timeout.connect(self._tick)
+        self._frame = QImage()
+        self._native = (0, 0)
+        self._pos_frames = 0
+        self._path = None
+        self._loaded = False
+        self._had_error = False
+        self._poster = QPixmap()
+        # mediaReady 延迟(单发)发出: 主窗口在 load() 返回后才 start(看门狗),
+        # 若 load() 内同步 emit mediaReady 会早于看门狗启动, 导致看门狗无人解除
+        # (兜底: GPU 媒体就绪本身也是异步事件)。故用单发定时器模拟异步就绪。
+        self._readyTimer = QTimer(self)
+        self._readyTimer.setSingleShot(True)
+        self._readyTimer.setInterval(150)
+        self._readyTimer.timeout.connect(self._emit_media_ready_async)
+
+    def _emit_media_ready_async(self):
+        """单发定时器触发, 在 watchDog 启动之后到达并停掉它(见 load 注释)"""
+        if self._loaded and self._cap is not None:
+            self.mediaReady.emit()
+
+    # ---------------- 对外接口(与 VideoWallpaperView 对齐) ----------------
+    def load(self, path):
+        """加载并循环播放视频壁纸(纯 CPU 软件渲染)"""
+        try:
+            path = os.path.normcase(os.path.abspath(path))
+        except Exception:
+            pass
+        self.stop()
+        self._cv2 = _get_cv2()
+        if self._cv2 is None:
+            self.errorOccurred.emit("未安装 OpenCV, 无法使用 CPU 渲染模式播放视频")
+            return
+        self._path = path
+        self._had_error = False
+        cap = None
+        try:
+            cap = self._cv2.VideoCapture(path)
+            if not cap.isOpened():
+                cap = None
+                self.errorOccurred.emit("OpenCV 无法打开该视频: %s" % path)
+                return
+            self._native = (int(cap.get(self._cv2.CAP_PROP_FRAME_WIDTH)),
+                            int(cap.get(self._cv2.CAP_PROP_FRAME_HEIGHT)))
+            self._pos_frames = 0
+            self._cap = cap
+            self._loaded = True
+            self._tick()
+            self._timer.start()
+            self._readyTimer.start()   # 异步发 mediaReady, 解除主窗口“超时未出画面”看门狗
+        except Exception as e:
+            print("CPU渲染: 打开视频失败:", repr(e))
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+                self._cap = None
+            self._loaded = False
+            self.errorOccurred.emit("CPU 渲染无法播放该视频: %s" % e)
+
+    def stop(self):
+        """停止播放并释放解码器(切换静态图或窗口关闭时调用)"""
+        self._timer.stop()
+        self._readyTimer.stop()
+        if self._cap is not None:
+            try:
+                self._cap.release()
+            except Exception:
+                pass
+        self._cap = None
+        self._frame = QImage()
+        self._pos_frames = 0
+        self._path = None
+        self._loaded = False
+        self._had_error = False
+        self.update()
+
+    def set_poster(self, pixmap):
+        """设置首帧兜底图(QPixmap): 首帧未解码出来前用该图盖住画面层。"""
+        if pixmap is not None and not pixmap.isNull():
+            self._poster = QPixmap(pixmap)
+        else:
+            self._poster = QPixmap()
+        self.update()
+
+    def set_rendering(self, enabled):
+        """CPU 渲染开关: 前台(enabled=True)恢复解码, 离开前台(False)停定时器+释放解码器,
+        以降低后台 CPU/GPU 占用。暂停时保留最后一帧画面(不黑屏)。"""
+        if not self._loaded or not self._path:
+            return
+        if enabled:
+            if self._timer.isActive():
+                return
+            self._cv2 = _get_cv2()
+            if self._cv2 is None:
+                return
+            try:
+                cap = self._cv2.VideoCapture(self._path)
+                if cap.isOpened():
+                    try:
+                        cap.set(self._cv2.CAP_PROP_POS_FRAMES, int(self._pos_frames))
+                    except Exception:
+                        pass
+                    self._cap = cap
+                    self._tick()
+                    self._timer.start()
+            except Exception as e:
+                print("CPU渲染: 恢复播放失败:", repr(e))
+        else:
+            self._timer.stop()
+            if self._cap is not None:
+                try:
+                    self._pos_frames = int(self._cap.get(self._cv2.CAP_PROP_POS_FRAMES))
+                except Exception:
+                    pass
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
+            self._cap = None
+
+    def set_known_native(self, w, h):
+        """外部(OpenCV)提前给出视频原生分辨率(接口对齐; 自身已可读取, 冗余安全)"""
+        if w > 0 and h > 0:
+            self._native = (int(w), int(h))
+
+    # ---------------- 内部实现 ----------------
+    def _tick(self):
+        """读一帧并转 QImage 上屏; 播到结尾自动回绕(循环)"""
+        cap = self._cap
+        cv2 = self._cv2
+        if cap is None or cv2 is None or not self._loaded:
+            return
+        try:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                try:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                except Exception:
+                    pass
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    if not self._had_error:
+                        self._had_error = True
+                        self.errorOccurred.emit("CPU 渲染解码视频失败")
+                    return
+            h, w = frame.shape[0], frame.shape[1]
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            self._frame = QImage(rgb.data, w, h, rgb.strides[0],
+                                 QImage.Format_RGB888).copy()
+            try:
+                self._pos_frames = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+            except Exception:
+                pass
+            self.update()
+        except Exception as e:
+            print("CPU渲染: 读取帧失败:", repr(e))
+
+    # ---------------- 绘制 ----------------
+    def paintEvent(self, event):
+        """把当前帧按 cover 铺满居中绘制(不变形, 中心裁剪)"""
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            vw, vh = self.width(), self.height()
+            if vw <= 0 or vh <= 0:
+                return
+            if not self._frame.isNull():
+                img = self._frame
+                iw, ih = img.width(), img.height()
+                if iw > 0 and ih > 0:
+                    scale = max(vw / float(iw), vh / float(ih))
+                    dw, dh = int(iw * scale), int(ih * scale)
+                    dx = (vw - dw) // 2
+                    dy = (vh - dh) // 2
+                    painter.drawImage(QRect(dx, dy, dw, dh), img,
+                                      QRect(0, 0, iw, ih))
+                    return
+            poster = getattr(self, "_poster", QPixmap())
+            if not poster.isNull():
+                p = poster
+                pw, ph = p.width(), p.height()
+                if pw > 0 and ph > 0:
+                    scale = max(vw / float(pw), vh / float(ph))
+                    dw, dh = int(pw * scale), int(ph * scale)
+                    dx = (vw - dw) // 2
+                    dy = (vh - dh) // 2
+                    painter.drawPixmap(dx, dy, dw, dh, p)
+        finally:
+            painter.end()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update()
+
+
 class VideoWallpaperView(QGraphicsView):
     """视频壁纸渲染层：用 QtMultimedia 的 QMediaPlayer + QGraphicsVideoItem 直接渲染 mp4，
     代替 OpenCV 后台线程逐帧解码。解码/缩放/渲染全部交给系统多媒体后端
@@ -2009,6 +2228,7 @@ class WallpaperDialog(QDialog):
         root.addWidget(wallpaper_box)
 
         self._build_style_section(root)
+        self._build_render_section(root)
 
         self.refresh_tiles()
 
@@ -2115,6 +2335,84 @@ class WallpaperDialog(QDialog):
             return
         self.owner.apply_wave_style()          # 立即应用到当前界面
         self._style_hint.setText("已保存并应用 ✓")
+
+    # ---------------- 渲染模式(action样式 下方新增分组) ----------------
+    def _build_render_section(self, root):
+        """个性化弹窗第三节: 视频壁纸渲染模式单选(gpu / cpu)。
+
+        - 默认 gpu(不开启 CPU), 与历史 GPU 渲染逻辑完全一致;
+        - cpu 为新增的 OpenCV 软件渲染组件(仅对 mp4 视频壁纸生效, 图片壁纸无关);
+        - 切换仅保存配置(conf), 不即时重建正在播放的媒体会话 —— 新模式在下次
+          应用视频壁纸/重启时按配置生效, 避免播放中热切换触发显卡驱动竞态。
+        """
+        conf = getattr(self.owner, "conf", None)
+        mode = "gpu"
+        if conf is not None:
+            mode = str(getattr(conf, "render_mode", "gpu") or "gpu").strip().lower()
+            if mode not in ("gpu", "cpu"):
+                mode = "gpu"
+
+        box = QGroupBox("渲染模式")
+        box.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; }")
+        v = QVBoxLayout(box)
+
+        desc = QLabel("视频壁纸的渲染方式：GPU 使用硬件加速(QtMultimedia)，CPU 使用 OpenCV 软件渲染。")
+        desc.setStyleSheet("color: #666;")
+        desc.setWordWrap(True)
+        desc.setContentsMargins(0, 20, 0, 6)
+        v.addWidget(desc)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 8)
+        self._render_group = QButtonGroup(self)
+        self._render_options = {}
+        for key, label, tip in (
+            ("gpu", "GPU渲染", "使用 QtMultimedia 硬件解码, CPU 占用低, 默认推荐"),
+            ("cpu", "CPU渲染", "使用 OpenCV 软件逐帧渲染, 兼容部分老旧/无加速环境"),
+        ):
+            rb = QRadioButton(label)
+            rb.setChecked(mode == key)
+            rb.setToolTip(tip)
+            rb.clicked.connect(lambda checked=False, k=key: self._on_render_clicked(k))
+            self._render_group.addButton(rb)
+            self._render_options[key] = rb
+            row.addWidget(rb)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        self._render_hint = QLabel("")
+        self._render_hint.setStyleSheet("color: #888;")
+        v.addWidget(self._render_hint)
+
+        root.addWidget(box)
+        self._refresh_render_hint()
+
+    def _on_render_clicked(self, key):
+        """渲染模式单选被点击(QButtonGroup 已互斥): 仅保存配置到 conf, 当前会话不做任何
+        渲染操作 —— 播放中切渲染层/重建媒体会话会触发显卡驱动竞态导致卡死, 因此新模式在
+        下次应用视频壁纸或重启时按配置生效(_ensure_video_player 自动选层)。"""
+        if key not in ("gpu", "cpu"):
+            return
+        conf = getattr(self.owner, "conf", None)
+        if conf is not None:
+            conf.render_mode = key
+            try:
+                update = getattr(conf, "update_render_mode_configure", None)
+                if callable(update):
+                    update()
+            except Exception as e:
+                print("保存渲染模式失败(不影响本次应用):", repr(e))
+        self._refresh_render_hint()
+
+    def _refresh_render_hint(self):
+        mode = "gpu"
+        if self._render_options.get("gpu") is not None and self._render_options["gpu"].isChecked():
+            mode = "gpu"
+        elif self._render_options.get("cpu") is not None and self._render_options["cpu"].isChecked():
+            mode = "cpu"
+        name = "GPU渲染" if mode == "gpu" else "CPU渲染"
+        note = "" if mode == "gpu" else "（重启后生效）"
+        self._render_hint.setText("当前渲染模式：%s%s" % (name, note))
 
     def refresh_tiles(self):
         """按壁纸目录内容重建 4 列网格(新增框 + 按时间排序的壁纸缩略图)"""
@@ -2891,13 +3189,28 @@ class ManaWin(QWidget):
         except Exception as e:
             print("保存壁纸选择失败(不影响本次应用):", e)
 
-    # ---------------- 视频壁纸(mp4)播放: QtMultimedia + QGraphicsVideoItem ----------------
+    # ---------------- 视频壁纸(mp4)播放: QtMultimedia(GPU) / OpenCV(CPU) ----------------
     def _ensure_video_player(self):
-        """懒创建视频壁纸渲染层(垫底透明 QGraphicsView + QGraphicsVideoItem, 仅当用到 mp4 时才创建)"""
-        _force_media_foundation()          # 先停用 DirectShow, 让 QtMultimedia 强制走 Media Foundation
+        """懒创建视频壁纸渲染层(仅当用到 mp4 时才创建)。
+
+        按当前配置的渲染模式选层:
+        - gpu(默认) → VideoWallpaperView: QtMultimedia + QGraphicsVideoItem 硬件解码渲染;
+        - cpu        → CvVideoWallpaperView: OpenCV 逐帧软件渲染(QTimer + QImage 上屏)。
+        两种渲染层都实现同一套接口(load/stop/set_poster/set_rendering/set_known_native +
+        errorOccurred/mediaReady 信号), 主窗口其余播放/后台化/失败回退逻辑完全复用。
+
+        注意: 渲染层只在“应用视频壁纸”这个自然播放边界创建。个性化弹窗里切换渲染模式
+        只保存配置(conf), 不在这里即时重建正在播放的会话 —— 避免播放中拆建媒体会话触发
+        显卡驱动竞态导致卡死/蓝屏。新模式在下一次应用/重启视频壁纸时按配置生效。"""
         if getattr(self, "_wallpaper_view", None) is not None:
             return
-        view = VideoWallpaperView(self)
+        if self._current_render_mode() == "cpu":
+            # CPU 软件渲染: 不依赖 Media Foundation, 不需 _force_media_foundation
+            view = CvVideoWallpaperView(self)
+        else:
+            # GPU(默认): 与历史逻辑完全一致 —— QtMultimedia 硬件解码
+            _force_media_foundation()      # 先停用 DirectShow, 让 QtMultimedia 强制走 Media Foundation
+            view = VideoWallpaperView(self)
         view.setGeometry(0, 0, self.width(), self.height())
         view.errorOccurred.connect(self._on_video_stall)
         view.mediaReady.connect(self._on_video_media_ready)
@@ -2909,6 +3222,16 @@ class ManaWin(QWidget):
         wd.timeout.connect(lambda: self._on_video_stall("播放超过 8 秒仍未输出画面"))
         self._video_watchdog = wd
         self._video_stall_shown = False
+
+    def _current_render_mode(self):
+        """返回当前配置的渲染模式(gpu/cpu, 非法值回退 gpu —— 默认不开启 CPU)。"""
+        mode = "gpu"
+        if self.conf is not None:
+            try:
+                mode = str(getattr(self.conf, "render_mode", "gpu") or "gpu").strip().lower()
+            except Exception:
+                mode = "gpu"
+        return mode if mode in ("gpu", "cpu") else "gpu"
 
     def _on_video_media_ready(self):
         """媒体已可播放 → 取消看门狗(避免误报)"""

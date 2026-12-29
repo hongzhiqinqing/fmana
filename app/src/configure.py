@@ -60,6 +60,7 @@ class Conf:
                 "wave-outer-color": "#8CC8FF",
                 "wave-inner-color": "#78B9F5",
                 "wave-text-color": "#FFFFFF",
+                "render-mode": "gpu",
                 "auto-upgrade": True,
                 "RD-address": "",
                 "RD-port": "",
@@ -141,6 +142,13 @@ class Conf:
         self.wave_inner_color = CONF_HEX_DEFAULT(self.json.get("wave-inner-color"), "#78B9F5")
         self.wave_text_color  = CONF_HEX_DEFAULT(self.json.get("wave-text-color"), "#FFFFFF")
 
+        # 视频壁纸渲染模式(render-mode): gpu=GPU渲染(QtMultimedia 硬件解码, 默认),
+        # cpu=CPU渲染(OpenCV 软件渲染)。非法值回退 gpu —— 默认不开启 CPU 渲染。
+        _render = str(self.json.get("render-mode", "gpu") or "gpu").strip().lower()
+        if _render not in ("gpu", "cpu"):
+            _render = "gpu"
+        self.render_mode = _render
+
         self.auto_upgrade       = self.json["auto-upgrade"]
         self.RD_address         = self.json["RD-address"]
         self.RD_port            = self.json.get("RD-port", "")
@@ -195,6 +203,15 @@ class Conf:
         self.json["wave-outer-color"] = str(getattr(self, "wave_outer_color", "#8CC8FF") or "#8CC8FF")
         self.json["wave-inner-color"] = str(getattr(self, "wave_inner_color", "#78B9F5") or "#78B9F5")
         self.json["wave-text-color"]  = str(getattr(self, "wave_text_color", "#FFFFFF") or "#FFFFFF")
+        self.update_json_to_file()
+
+    def update_render_mode_configure(self):
+        """更新视频壁纸渲染模式(render-mode: gpu/cpu): 个性化弹窗里切换后落盘, 重启后恢复。"""
+        val = str(getattr(self, "render_mode", "gpu") or "gpu").strip().lower()
+        if val not in ("gpu", "cpu"):
+            val = "gpu"
+        self.render_mode = val
+        self.json["render-mode"] = val
         self.update_json_to_file()
 
     def update_sign_server_configure(self):

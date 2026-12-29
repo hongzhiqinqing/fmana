@@ -11,8 +11,8 @@
     ],
     "wallpaper-index": 11,
     "wave-pos": [
-        777,
-        371
+        770,
+        346
     ],
     "wave-size": 416,
     "auto-upgrade": true,
@@ -31,5 +31,6 @@
     "wave-style": "heartbeat",
     "wave-outer-color": "#73F1FF",
     "wave-inner-color": "#78B9F5",
-    "wave-text-color": "#000000"
+    "wave-text-color": "#000000",
+    "render-mode": "cpu"
 }
